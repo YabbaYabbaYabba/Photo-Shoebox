@@ -1,0 +1,399 @@
+"""Scanning, scoring and file operations for Blur Finder.
+
+Sharpness score = variance of the Laplacian, computed per tile on a 4x4 grid of a
+photo resized to 1024 px on its long side. The score kept is the *sharpest* tile,
+so a portrait with a sharp subject and a blurred background is not flagged.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import sqlite3
+import threading
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    HEIF = True
+except ImportError:  # HEIC support is optional
+    HEIF = False
+
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+if HEIF:
+    PHOTO_EXTS |= {".heic", ".heif"}
+SKIP_DIRS = {"_todelete", "@eadir", "#recycle", "$recycle.bin", ".thumbnails"}
+TODELETE = "_ToDelete"
+LONG = 1024
+BATCH = 64
+
+
+def data_dir() -> str:
+    d = os.environ.get("BLURFINDER_DATA") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "BlurFinder")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------------------------------------------------------------- scoring
+
+def _load_gray(path: str):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"):
+        data = np.fromfile(path, dtype=np.uint8)  # works with unicode / UNC paths
+        img = cv2.imdecode(data, cv2.IMREAD_REDUCED_GRAYSCALE_2)
+        if img is None:
+            img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+        if img is not None:
+            return img
+    im = Image.open(path)
+    im.draft("L", (LONG, LONG))
+    im = ImageOps.exif_transpose(im).convert("L")
+    im.thumbnail((LONG, LONG))
+    return np.asarray(im)
+
+
+def score_file(path: str):
+    """Return (path, best_tile, global, w, h, note). Runs in worker processes."""
+    try:
+        g = _load_gray(path)
+        if g is None:
+            return path, None, None, 0, 0, "unreadable"
+        h, w = g.shape[:2]
+        s = LONG / max(h, w)
+        if s < 1:
+            g = cv2.resize(g, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+            h, w = g.shape[:2]
+        lap = cv2.Laplacian(g, cv2.CV_64F)
+        tiles = [
+            lap[i * h // 4:(i + 1) * h // 4, j * w // 4:(j + 1) * w // 4].var()
+            for i in range(4) for j in range(4)
+        ]
+        return path, round(float(max(tiles)), 1), round(float(lap.var()), 1), w, h, ""
+    except Exception as e:  # noqa: BLE001 - report any decode problem per file
+        return path, None, None, 0, 0, f"error: {e}"[:200]
+
+
+# ---------------------------------------------------------------- database
+
+class Library:
+    """SQLite store of scores. One row per photo; status is '', 'keep', 'moved' or 'recycled'."""
+
+    def __init__(self, path: str | None = None):
+        self.path = path or os.path.join(data_dir(), "library.db")
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS photos(
+                path TEXT PRIMARY KEY, root TEXT, score REAL, gscore REAL,
+                w INT, h INT, size INT, mtime REAL, note TEXT, status TEXT DEFAULT '');
+            CREATE INDEX IF NOT EXISTS ix_root_score ON photos(root, score);
+            CREATE TABLE IF NOT EXISTS moves(
+                id INTEGER PRIMARY KEY, batch INT, original TEXT, dest TEXT, kind TEXT, at REAL);
+            """
+        )
+
+    def roots(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT root, COUNT(*), SUM(score IS NULL), MAX(mtime) FROM photos GROUP BY root"
+            ).fetchall()
+        return [{"root": r[0], "count": r[1], "errors": r[2] or 0} for r in rows]
+
+    def known(self, root: str) -> set[str]:
+        with self.lock:
+            return {r[0] for r in self.db.execute("SELECT path FROM photos WHERE root=?", (root,))}
+
+    def add(self, root: str, results):
+        with self.lock, self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO photos(path,root,score,gscore,w,h,size,mtime,note,status)"
+                " VALUES(?,?,?,?,?,?,?,?,?,'')",
+                [(p, root, b, g, w, h, sz, mt, n) for p, b, g, w, h, n, sz, mt in results],
+            )
+
+    def forget_errors(self, root: str):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM photos WHERE root=? AND score IS NULL", (root,))
+
+    def remove_root(self, root: str):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM photos WHERE root=?", (root,))
+
+    def histogram(self, root: str):
+        with self.lock:
+            scores = [r[0] for r in self.db.execute(
+                "SELECT score FROM photos WHERE root=? AND score IS NOT NULL AND status IN ('','keep')", (root,))]
+        if not scores:
+            return {"total": 0, "bins": [], "edges": []}
+        edges = [0, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200, 250, 300, 400, 500]
+        a = np.array(scores)
+        counts = [int(((a >= lo) & (a < hi)).sum()) for lo, hi in zip(edges, edges[1:])]
+        return {"total": len(scores), "bins": counts, "edges": edges}
+
+    def query(self, root, threshold, folder="", show_kept=False, sort="score", offset=0, limit=120):
+        where = ["root=?", "score IS NOT NULL", "score < ?"]
+        args: list = [root, threshold]
+        where.append("status IN ('', 'keep')" if show_kept else "status=''")
+        if folder:
+            where.append("path LIKE ?")
+            args.append(os.path.join(root, folder) + os.sep + "%")
+        order = {"score": "score", "name": "path", "size": "size DESC"}.get(sort, "score")
+        sql_where = " AND ".join(where)
+        with self.lock:
+            total, size = self.db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(size),0) FROM photos WHERE {sql_where}", args).fetchone()
+            rows = self.db.execute(
+                f"SELECT path, score, w, h, size, status FROM photos WHERE {sql_where}"
+                f" ORDER BY {order} LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()
+        return {
+            "total": total, "bytes": size,
+            "items": [{"path": p, "rel": os.path.relpath(p, root), "score": s, "w": w, "h": h,
+                       "size": sz, "status": st} for p, s, w, h, sz, st in rows],
+        }
+
+    def folders(self, root: str, threshold: float):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT path FROM photos WHERE root=? AND score < ? AND status=''", (root, threshold))
+            counts: dict[str, int] = {}
+            for (p,) in rows:
+                top = os.path.relpath(p, root).split(os.sep)[0]
+                if top != os.path.basename(p):
+                    counts[top] = counts.get(top, 0) + 1
+        return sorted(({"name": k, "count": v} for k, v in counts.items()), key=lambda x: x["name"])
+
+    def set_status(self, paths, status):
+        with self.lock, self.db:
+            self.db.executemany("UPDATE photos SET status=? WHERE path=?", [(status, p) for p in paths])
+
+
+# ---------------------------------------------------------------- scanner
+
+class Scanner:
+    def __init__(self, lib: Library, workers: int | None = None):
+        self.lib = lib
+        self.workers = workers or max(2, min(12, (os.cpu_count() or 4) - 2))
+        self.state = {"running": False, "phase": "idle", "root": "", "done": 0, "total": 0,
+                      "errors": 0, "started": 0.0, "eta": None, "message": ""}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def status(self):
+        s = dict(self.state)
+        if s["running"] and s["done"] and s["started"]:
+            rate = s["done"] / max(1e-6, time.time() - s["started"])
+            s["rate"] = round(rate * 60)
+            s["eta"] = round((s["total"] - s["done"]) / rate) if rate else None
+        return s
+
+    def start(self, root: str, rescan_errors=True):
+        if self.state["running"]:
+            return False
+        root = os.path.normpath(root)
+        self._stop.clear()
+        self.state.update(running=True, phase="listing", root=root, done=0, total=0, errors=0,
+                          started=0.0, eta=None, message="Finding photos…")
+        self._thread = threading.Thread(target=self._run, args=(root, rescan_errors), daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self, root, rescan_errors):
+        try:
+            if rescan_errors:
+                self.lib.forget_errors(root)
+            known = self.lib.known(root)
+            todo = []
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+                if self._stop.is_set():
+                    break
+                for fn in fns:
+                    if os.path.splitext(fn)[1].lower() in PHOTO_EXTS:
+                        p = os.path.join(dp, fn)
+                        if p not in known:
+                            todo.append(p)
+                self.state["message"] = f"Finding photos… {len(todo):,} new"
+            self.state.update(phase="scanning", total=len(todo), started=time.time(),
+                              message=f"{len(known):,} already scanned" if known else "")
+            if self._stop.is_set() or not todo:
+                return
+            pending = []
+            with ProcessPoolExecutor(max_workers=self.workers) as ex:
+                it = iter(todo)
+                futs = {}
+                for p in it:  # keep a bounded window in flight so Stop is quick
+                    futs[ex.submit(score_file, p)] = p
+                    if len(futs) >= self.workers * 4:
+                        break
+                while futs:
+                    done_f = next(as_completed(futs))
+                    futs.pop(done_f)
+                    p, b, g, w, h, note = done_f.result()
+                    try:
+                        st = os.stat(p)
+                        sz, mt = st.st_size, st.st_mtime
+                    except OSError:
+                        sz, mt = 0, 0
+                    pending.append((p, b, g, w, h, note, sz, mt))
+                    self.state["done"] += 1
+                    if b is None:
+                        self.state["errors"] += 1
+                    if len(pending) >= BATCH:
+                        self.lib.add(root, pending)
+                        pending = []
+                    if not self._stop.is_set():
+                        nxt = next(it, None)
+                        if nxt:
+                            futs[ex.submit(score_file, nxt)] = nxt
+                if pending:
+                    self.lib.add(root, pending)
+        except Exception as e:  # noqa: BLE001
+            self.state["message"] = f"Scan failed: {e}"
+        finally:
+            stopped = self._stop.is_set()
+            self.state.update(running=False, phase="stopped" if stopped else "done", eta=None)
+            if not self.state["message"].startswith("Scan failed"):
+                self.state["message"] = "Paused – press Scan to resume" if stopped else "Scan complete"
+
+
+# ---------------------------------------------------------------- import
+
+def import_csv(lib: Library, csv_path: str, root: str) -> int:
+    """Import a scores.csv (path, global_var, best_tile_var, w, h, note)."""
+    root = os.path.normpath(root)
+    rows = []
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            p = r.get("path", "")
+            if not p:
+                continue
+            b = float(r["best_tile_var"]) if r.get("best_tile_var") else None
+            g = float(r["global_var"]) if r.get("global_var") else None
+            if b is None:
+                continue  # leave errors for a rescan
+            if b < 500 and not os.path.exists(p):
+                continue  # already moved or deleted since that scan
+            rows.append((p, b, g, int(r.get("w") or 0), int(r.get("h") or 0), r.get("note", ""), 0, 0))
+    lib.add(root, rows)
+    return len(rows)
+
+
+# ---------------------------------------------------------------- images
+
+def image_jpeg(path: str, size: int, quality=78) -> bytes:
+    im = Image.open(path)
+    im.draft("RGB", (size * 2, size * 2))
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    im.thumbnail((size, size))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=quality)
+    return b.getvalue()
+
+
+class ThumbCache:
+    def __init__(self):
+        self.dir = os.path.join(data_dir(), "thumbs")
+        os.makedirs(self.dir, exist_ok=True)
+
+    def get(self, path: str) -> bytes:
+        import hashlib
+
+        key = hashlib.sha1(path.encode("utf-8")).hexdigest()
+        f = os.path.join(self.dir, key[:2], key + ".jpg")
+        if os.path.exists(f):
+            with open(f, "rb") as fh:
+                return fh.read()
+        data = image_jpeg(path, 360, 72)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "wb") as fh:
+            fh.write(data)
+        return data
+
+
+# ---------------------------------------------------------------- file actions
+
+def move_to_todelete(lib: Library, root: str, paths: list[str]):
+    """Move files into <root>/_ToDelete keeping their sub-folders. Never deletes."""
+    batch = int(time.time() * 1000)
+    moved, failed = [], []
+    for p in paths:
+        try:
+            rel = os.path.relpath(p, root)
+            if rel.startswith(".."):
+                raise ValueError("outside the scanned folder")
+            dest = os.path.join(root, TODELETE, rel)
+            if os.path.exists(dest):
+                raise FileExistsError("already in _ToDelete")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(p, dest)  # same folder tree, so a fast rename (server-side on a NAS)
+            moved.append((p, dest))
+        except Exception as e:  # noqa: BLE001
+            failed.append({"path": p, "error": str(e)})
+    _log_moves(lib, batch, moved, "move")
+    lib.set_status([m[0] for m in moved], "moved")
+    return {"moved": len(moved), "failed": failed, "batch": batch}
+
+
+def recycle(lib: Library, paths: list[str]):
+    from send2trash import send2trash
+
+    batch = int(time.time() * 1000)
+    done, failed = [], []
+    for p in paths:
+        try:
+            send2trash(p)
+            done.append((p, ""))
+        except Exception as e:  # noqa: BLE001
+            failed.append({"path": p, "error": str(e)})
+    _log_moves(lib, batch, done, "recycle")
+    lib.set_status([d[0] for d in done], "recycled")
+    return {"moved": len(done), "failed": failed, "batch": batch}
+
+
+def _log_moves(lib, batch, pairs, kind):
+    with lib.lock, lib.db:
+        lib.db.executemany("INSERT INTO moves(batch,original,dest,kind,at) VALUES(?,?,?,?,?)",
+                           [(batch, o, d, kind, time.time()) for o, d in pairs])
+
+
+def history(lib: Library):
+    with lib.lock:
+        rows = lib.db.execute(
+            "SELECT batch, kind, COUNT(*), MIN(at) FROM moves GROUP BY batch ORDER BY batch DESC LIMIT 30"
+        ).fetchall()
+    return [{"batch": b, "kind": k, "count": c, "at": a} for b, k, c, a in rows]
+
+
+def undo(lib: Library, batch: int):
+    with lib.lock:
+        rows = lib.db.execute("SELECT id, original, dest, kind FROM moves WHERE batch=?", (batch,)).fetchall()
+    restored, failed = 0, []
+    for mid, orig, dest, kind in rows:
+        if kind != "move":
+            failed.append({"path": orig, "error": "restore this one from the Recycle Bin"})
+            continue
+        try:
+            if os.path.exists(orig):
+                raise FileExistsError("a file is already at the original location")
+            os.makedirs(os.path.dirname(orig), exist_ok=True)
+            os.replace(dest, orig)
+            with lib.lock, lib.db:
+                lib.db.execute("DELETE FROM moves WHERE id=?", (mid,))
+            lib.set_status([orig], "")
+            restored += 1
+        except Exception as e:  # noqa: BLE001
+            failed.append({"path": orig, "error": str(e)})
+    return {"restored": restored, "failed": failed}

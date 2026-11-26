@@ -1,0 +1,14 @@
+# PyInstaller spec:  pyinstaller BlurFinder.spec
+from PyInstaller.utils.hooks import collect_all
+
+datas = [("blurfinder/ui", "ui")]
+binaries, hidden = [], []
+for pkg in ("webview", "pillow_heif"):
+    d, b, h = collect_all(pkg)
+    datas += d; binaries += b; hidden += h
+
+a = Analysis(["run.py"], datas=datas, binaries=binaries, hiddenimports=hidden + ["clr"],
+             excludes=["tkinter", "matplotlib", "pytest", "IPython"])
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="BlurFinder", icon="assets/icon.ico",
+          console=False, upx=False)
