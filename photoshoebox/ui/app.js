@@ -467,7 +467,7 @@ $("#actMove").onclick = async () => {
     }
   }
   const ok = await confirmDlg(`Move ${fmtN(paths.length)} ${S.mode === "dupes" ? "duplicates" : "photos"}?`,
-    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Nothing is deleted – you can undo this from History, then delete the folder yourself when you're sure.</p>`,
+    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Nothing is deleted – you can undo this from History. When you're sure, use ⋯ → Empty _ToDelete folder.</p>`,
     "Move to _ToDelete");
   if (!ok) return;
   const r = await runJob(() => api.start_move(S.root, paths, S.mode === "dupes"), "Moving to _ToDelete", "Moved");
@@ -478,7 +478,7 @@ $("#actMove").onclick = async () => {
 
 /* Runs a background move / recycle / undo and shows its progress. Resolves with
    the job's result, the refusal from start, or null if another job is running. */
-async function runJob(start, title, verb) {
+async function runJob(start, title, verb, noun = "photos") {
   const st = await start();
   if (st.refused) return st;
   if (!st.started) { toast("Another move is still running – wait for it to finish."); return null; }
@@ -497,8 +497,9 @@ async function runJob(start, title, verb) {
     if (!s.running) break;
     const pct = s.total ? Math.floor((s.done / s.total) * 100) : 0;
     $("#jobBar").style.width = pct + "%";
-    $("#jobPct").textContent = pct + "%";
-    $("#jobMsg").textContent = `${verb} ${fmtN(s.done)} of ${fmtN(s.total)} photos`;
+    $("#jobBar").parentElement.classList.toggle("indet", !s.total);
+    $("#jobPct").textContent = s.total ? pct + "%" : "";
+    $("#jobMsg").textContent = s.total ? `${verb} ${fmtN(s.done)} of ${fmtN(s.total)} ${noun}` : "Counting files…";
     $("#jobEta").innerHTML = etaHtml({ running: true, eta: s.eta, elapsed: s.elapsed, rate: s.rate });
     await new Promise((res) => setTimeout(res, 250));
   }
@@ -559,6 +560,22 @@ async function loadHistory() {
   }
 }
 
+async function emptyToDelete() {
+  const td = S.root + "\\_ToDelete";
+  toast("Checking _ToDelete…", null, null, 1500);
+  const info = await api.todelete_info(S.root);
+  if (!info.files) { toast(info.exists ? "_ToDelete is already empty." : "There is no _ToDelete folder here yet."); return; }
+  const ok = await confirmDlg(`Permanently delete ${fmtN(info.files)} files (${fmtBytes(info.bytes)})?`,
+    `<p>Everything in <b>${esc(td)}</b> is deleted for good – it does <b>not</b> go to the Recycle Bin, and these moves can no longer be undone from History.</p>`,
+    "Delete permanently", true);
+  if (!ok) return;
+  const r = await runJob(() => api.start_empty_todelete(S.root), "Emptying _ToDelete", "Deleted", "files");
+  if (!r) return;
+  if (r.failed.length) toast(`${r.failed.length} could not be deleted: ${r.failed[0].error}`, null, null, 8000);
+  toast(`${r.stopped ? "Stopped – deleted" : "Deleted"} ${fmtN(r.deleted)} files · ${fmtBytes(r.bytes)} freed`, null, null, 8000);
+  loadHistory();
+}
+
 /* ---------------------------------------------------------------- more menu */
 $("#more").onclick = (e) => { e.stopPropagation(); $("#moreMenu").hidden = !$("#moreMenu").hidden; };
 document.addEventListener("click", () => { $("#moreMenu").hidden = true; });
@@ -567,6 +584,7 @@ $("#moreMenu").onclick = async (e) => {
   if (!act) return;
   if (act === "open") api.open_folder(S.root);
   if (act === "opentd") api.open_folder(S.root + "\\_ToDelete");
+  if (act === "emptytd") emptyToDelete();
   if (act === "import") {
     const n = await api.import_csv(S.root);
     if (n != null) { toast(`Imported ${fmtN(n)} scores`); await loadLibs(S.root); }

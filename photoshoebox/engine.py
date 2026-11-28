@@ -480,6 +480,80 @@ def recycle(lib: Library, paths: list[str], progress=None, cancel=None):
     return b.result()
 
 
+def _todelete_files(root: str):
+    """All files under <root>/_ToDelete as (path, size), deepest folders included."""
+    out, stack = [], [os.path.join(root, TODELETE)]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        try:
+                            out.append((e.path, e.stat(follow_symlinks=False).st_size))
+                        except OSError:
+                            out.append((e.path, 0))
+        except OSError:
+            pass
+    return out
+
+
+def todelete_info(root: str):
+    files = _todelete_files(root)
+    return {"files": len(files), "bytes": sum(s for _, s in files),
+            "exists": os.path.isdir(os.path.join(root, TODELETE))}
+
+
+def empty_todelete(lib: Library, root: str, progress=None, cancel=None):
+    """Permanently delete everything in <root>/_ToDelete (after the user confirmed).
+    Deleted files leave History, since they can't be undone any more."""
+    import stat
+
+    top = os.path.join(root, TODELETE)
+    files = _todelete_files(root)
+    total = len(files)
+    if progress:
+        progress(0, total)
+    deleted, freed, failed, gone = 0, 0, [], []
+
+    def forget():
+        if gone:
+            with lib.lock, lib.db:
+                lib.db.executemany("DELETE FROM moves WHERE kind='move' AND dest=?", [(g,) for g in gone])
+            gone.clear()
+
+    for i, (p, size) in enumerate(files):
+        if cancel and cancel.is_set():
+            break
+        try:
+            try:
+                os.remove(p)
+            except PermissionError:
+                os.chmod(p, stat.S_IWRITE)  # read-only file
+                os.remove(p)
+            deleted += 1
+            freed += size
+            gone.append(p)
+        except FileNotFoundError:
+            gone.append(p)
+        except Exception as e:  # noqa: BLE001
+            failed.append({"path": p, "error": str(e)})
+        if len(gone) >= 200:
+            forget()
+        if progress:
+            progress(i + 1, total)
+    forget()
+    # remove the now-empty folders, deepest first, then _ToDelete itself
+    for d, _, _ in os.walk(top, topdown=False):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return {"deleted": deleted, "bytes": freed, "failed": failed, "stopped": bool(cancel and cancel.is_set())}
+
+
 class FileJob:
     """Runs one move / recycle / undo at a time in the background and reports progress."""
 

@@ -203,6 +203,14 @@ class Api:
                              lambda prog, cancel: engine.undo(self._lib, batch, prog, cancel))
         return {"started": ok}
 
+    def todelete_info(self, root):
+        return engine.todelete_info(root)
+
+    def start_empty_todelete(self, root):
+        ok = self._job.start("delete", 0,
+                             lambda prog, cancel: engine.empty_todelete(self._lib, root, prog, cancel))
+        return {"started": ok}
+
     def job_status(self):
         return self._job.status()
 

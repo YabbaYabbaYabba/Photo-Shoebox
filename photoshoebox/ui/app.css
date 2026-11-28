@@ -150,6 +150,7 @@ select{background:var(--bg);border:1px solid var(--line);border-radius:8px;paddi
 .dlg.job{display:flex;flex-direction:column;gap:10px}
 .dlg.job h3{margin:0}
 .dlg.job .bar{height:8px}
+.dlg.job .bar i{transition:width .15s linear}
 .dlg.job .row{margin-top:6px}
 
 .toasts{position:fixed;right:18px;bottom:86px;display:flex;flex-direction:column;gap:8px;z-index:70}

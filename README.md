@@ -12,7 +12,7 @@
 - **Smart blur score** — each photo is split into a 4×4 grid and only the *sharpest* part counts, so portraits with a sharp face and a soft background aren't flagged.
 - **One slider** — drag the blur cut-off and the grid and histogram update live, blurriest first. Filter by folder, sort by name or size.
 - **Inspect before you decide** — double-click for a full-screen view, click to zoom to 100 % where you clicked. Keyboard: `←` `→` browse, `D` select, `K` keep, `Space` zoom, `Esc` close.
-- **Nothing is deleted** — selected photos move to a `_ToDelete` folder inside the library, keeping their sub-folders, with a progress bar and time left for big batches (Stop at any time; what was moved so far stays in History). Every move can be undone from History. Delete the folder yourself when you're sure (or use the Recycle Bin option for local folders).
+- **Nothing is deleted** — selected photos move to a `_ToDelete` folder inside the library, keeping their sub-folders, with a progress bar and time left for big batches (Stop at any time; what was moved so far stays in History). Every move can be undone from History. When you're sure, **⋯ → Empty _ToDelete folder…** deletes it for good, also with a progress bar (or use the Recycle Bin option for local folders).
 - **Keep** — mark photos you want to keep (e.g. a plain blue sky that only *looks* soft) and they won't show up again.
 - **Private** — runs only on your PC. No account, no internet, no uploads.
 - Light and dark mode.

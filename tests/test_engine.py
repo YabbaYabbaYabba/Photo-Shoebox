@@ -75,6 +75,19 @@ def run(tmp):
         time.sleep(0.05)
     assert job.status()["result"]["restored"] == 2 and all(os.path.exists(p) for p in many)
 
+    # emptying _ToDelete deletes for good, removes the folder and clears those moves from History
+    r2 = engine.move_to_todelete(lib, root, many[3:])
+    info = engine.todelete_info(root)
+    assert info["files"] == 3 and info["bytes"] > 0, info
+    steps = []
+    e = engine.empty_todelete(lib, root, lambda d, t: steps.append((d, t)))
+    assert e["deleted"] == 3 and e["bytes"] == info["bytes"] and not e["failed"], e
+    assert steps[0] == (0, 3) and steps[-1] == (3, 3)
+    assert not os.path.exists(os.path.join(root, engine.TODELETE))
+    assert engine.undo_count(lib, r2["batch"]) == 0
+    assert engine.todelete_info(root) == {"files": 0, "bytes": 0, "exists": False}
+    blurry["total"] -= 3
+
     lib.set_status(paths[:1], "keep")
     assert lib.query(root, 100, limit=500)["total"] == blurry["total"] - 1
     assert lib.query(root, 100, show_kept=True, limit=500)["total"] == blurry["total"]
