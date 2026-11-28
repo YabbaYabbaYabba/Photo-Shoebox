@@ -3,6 +3,6 @@ import multiprocessing
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    from blurfinder.app import main
+    from photoshoebox.app import main
 
     main()

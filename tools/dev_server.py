@@ -2,15 +2,15 @@
 
     python tools/dev_server.py [port]      ->  http://localhost:8765/?dev
 
-Set BLURFINDER_DATA to use a separate library (e.g. demo data)."""
+Set SHOEBOX_DATA to use a separate library (e.g. demo data)."""
 import json
 import os
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from blurfinder import images  # noqa: E402
-from blurfinder.app import Api, resource  # noqa: E402
+from photoshoebox import images  # noqa: E402
+from photoshoebox.app import Api, resource  # noqa: E402
 
 api = Api()
 UI = resource("ui")
@@ -30,7 +30,7 @@ class H(SimpleHTTPRequestHandler):
     def do_POST(self):
         name = self.path.split("/api/", 1)[-1]
         args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "[]")
-        if name.startswith("_") or not hasattr(api, name) or name in ("pick_folder", "import_csv", "image_base"):
+        if name.startswith("_") or not hasattr(api, name) or name in ("pick_folder", "import_csv", "image_base", "export_dupes"):
             res, code = ({"base": "", "token": ""}, 200) if name == "image_base" else ({"error": "not available in dev server"}, 404)
         else:
             res, code = getattr(api, name)(*args), 200

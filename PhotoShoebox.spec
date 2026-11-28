@@ -1,7 +1,7 @@
-# PyInstaller spec:  pyinstaller BlurFinder.spec
+# PyInstaller spec:  pyinstaller PhotoShoebox.spec
 from PyInstaller.utils.hooks import collect_all
 
-datas = [("blurfinder/ui", "ui")]
+datas = [("photoshoebox/ui", "ui")]
 binaries, hidden = [], []
 for pkg in ("webview", "pillow_heif"):
     d, b, h = collect_all(pkg)
@@ -10,5 +10,5 @@ for pkg in ("webview", "pillow_heif"):
 a = Analysis(["run.py"], datas=datas, binaries=binaries, hiddenimports=hidden + ["clr"],
              excludes=["tkinter", "matplotlib", "pytest", "IPython"])
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="BlurFinder", icon="assets/icon.ico",
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="PhotoShoebox", icon="assets/icon.ico",
           console=False, upx=False)

@@ -69,4 +69,29 @@ for year in (2019, 2020, 2021, 2022, 2023):
             img = cv2.GaussianBlur(img, (0, 0), rng.uniform(2, 4))
         name = f"IMG_{year}{rng.randint(1, 12):02d}{rng.randint(1, 28):02d}_{1000 + i}.jpg"
         cv2.imwrite(os.path.join(d, name), img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+if "--dupes" in sys.argv:
+    # duplicates for the duplicate finder: exact copies, smaller re-saved copies, a burst
+    import shutil
+
+    from PIL import Image
+
+    src = os.path.join(out, "Photos from 2021")
+    picks = sorted(os.listdir(src))[:6]
+    albums = os.path.join(out, "Albums", "Summer")
+    shared = os.path.join(out, "Albums", "Shared with me")
+    os.makedirs(albums, exist_ok=True)
+    os.makedirs(shared, exist_ok=True)
+    for n in picks[:3]:                                   # exact copies
+        shutil.copy2(os.path.join(src, n), os.path.join(albums, n))
+    for k, n in enumerate(picks[3:6]):                     # resized + recompressed
+        im = Image.open(os.path.join(src, n))
+        im.thumbnail((800, 800))
+        im.save(os.path.join(shared, f"IMG-2021070{k}-WA000{k}.jpg"), quality=60)
+    burst = scene()
+    for k in range(2):                                     # burst: near-identical, 1 s apart
+        im = Image.fromarray(cv2.cvtColor(np.clip(burst.astype(int) + k * 2, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB))
+        ex = Image.Exif()
+        ex.get_ifd(0x8769)[36867] = f"2023:08:14 18:22:0{k}"
+        im.save(os.path.join(out, "Photos from 2023", f"IMG_20230814_18220{k}.jpg"), quality=90, exif=ex)
 print("done", out)

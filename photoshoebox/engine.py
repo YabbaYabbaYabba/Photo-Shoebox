@@ -1,4 +1,4 @@
-"""Scanning, scoring and file operations for Blur Finder.
+"""Scanning, scoring and file operations for Photo Shoebox.
 
 Sharpness score = variance of the Laplacian, computed per tile on a 4x4 grid of a
 photo resized to 1024 px on its long side. The score kept is the *sharpest* tile,
@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import cv2
@@ -35,11 +36,66 @@ LONG = 1024
 BATCH = 64
 
 
+class Eta:
+    """Time-left estimate from the recent rate (last ~90 s), so it settles quickly
+    and follows speed changes (a folder of big files, slow HEIC decoding, a busy NAS)."""
+
+    def __init__(self, window=90.0):
+        self.window = window
+        self.samples: deque = deque()
+        self.started = time.time()
+
+    def update(self, done: float):
+        now = time.time()
+        self.samples.append((now, done))
+        while len(self.samples) > 2 and now - self.samples[0][0] > self.window:
+            self.samples.popleft()
+
+    def rate(self):
+        if len(self.samples) < 2:
+            return None
+        (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
+        if t1 - t0 < 3 or d1 <= d0:
+            return None
+        return (d1 - d0) / (t1 - t0)
+
+    def left(self, done: float, total: float):
+        r = self.rate()
+        return None if not r else round(max(0.0, total - done) / r)
+
+    def elapsed(self):
+        return round(time.time() - self.started)
+
+
 def data_dir() -> str:
-    d = os.environ.get("BLURFINDER_DATA") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "BlurFinder")
+    env = os.environ.get("SHOEBOX_DATA")
+    if env:
+        os.makedirs(env, exist_ok=True)
+        return env
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "PhotoShoebox")
+    if not os.path.isdir(d):
+        _migrate(os.path.join(base, "BlurFinder"), d)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def _migrate(old: str, new: str):
+    """First run after the rename from Blur Finder: copy (not move) the library and
+    settings, so nothing scanned is lost and the old exe keeps working. Thumbnails are
+    rebuilt on demand."""
+    if not os.path.isfile(os.path.join(old, "library.db")):
+        return
+    import shutil
+
+    tmp = new + ".migrating"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    for name in ("library.db", "library.db-wal", "library.db-shm", "settings.json"):
+        src = os.path.join(old, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(tmp, name))
+    os.replace(tmp, new)  # only appears once fully copied
 
 
 # ---------------------------------------------------------------- scoring
@@ -99,15 +155,23 @@ class Library:
             CREATE INDEX IF NOT EXISTS ix_root_score ON photos(root, score);
             CREATE TABLE IF NOT EXISTS moves(
                 id INTEGER PRIMARY KEY, batch INT, original TEXT, dest TEXT, kind TEXT, at REAL);
+            CREATE TABLE IF NOT EXISTS fingerprints(
+                path TEXT PRIMARY KEY, root TEXT, kind TEXT, size INT, mtime REAL, sha1 TEXT,
+                w INT, h INT, dhash INT, taken TEXT, camera TEXT, err TEXT, status TEXT DEFAULT '');
+            CREATE INDEX IF NOT EXISTS ix_fp_root ON fingerprints(root);
+            CREATE TABLE IF NOT EXISTS dupe_ok(key TEXT PRIMARY KEY, at REAL);
             """
         )
+        self.version = 0  # bumped on every change that can alter duplicate groups
 
     def roots(self):
         with self.lock:
-            rows = self.db.execute(
-                "SELECT root, COUNT(*), SUM(score IS NULL), MAX(mtime) FROM photos GROUP BY root"
-            ).fetchall()
-        return [{"root": r[0], "count": r[1], "errors": r[2] or 0} for r in rows]
+            blur = {r[0]: (r[1], r[2] or 0) for r in self.db.execute(
+                "SELECT root, COUNT(*), SUM(score IS NULL) FROM photos GROUP BY root")}
+            dup = {r[0]: r[1] for r in self.db.execute(
+                "SELECT root, COUNT(*) FROM fingerprints GROUP BY root")}
+        return [{"root": r, "count": blur.get(r, (0, 0))[0], "errors": blur.get(r, (0, 0))[1],
+                 "dupe_count": dup.get(r, 0)} for r in sorted(set(blur) | set(dup))]
 
     def known(self, root: str) -> set[str]:
         with self.lock:
@@ -128,6 +192,8 @@ class Library:
     def remove_root(self, root: str):
         with self.lock, self.db:
             self.db.execute("DELETE FROM photos WHERE root=?", (root,))
+            self.db.execute("DELETE FROM fingerprints WHERE root=?", (root,))
+        self.version += 1
 
     def histogram(self, root: str):
         with self.lock:
@@ -173,8 +239,13 @@ class Library:
         return sorted(({"name": k, "count": v} for k, v in counts.items()), key=lambda x: x["name"])
 
     def set_status(self, paths, status):
+        """Blur 'keep' is only about blur; moves/recycles apply to both views."""
         with self.lock, self.db:
             self.db.executemany("UPDATE photos SET status=? WHERE path=?", [(status, p) for p in paths])
+            if status in ("", "moved", "recycled"):
+                self.db.executemany("UPDATE fingerprints SET status=? WHERE path=?",
+                                    [(status, p) for p in paths])
+        self.version += 1
 
 
 # ---------------------------------------------------------------- scanner
@@ -187,13 +258,15 @@ class Scanner:
                       "errors": 0, "started": 0.0, "eta": None, "message": ""}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._eta = Eta()
 
     def status(self):
         s = dict(self.state)
-        if s["running"] and s["done"] and s["started"]:
-            rate = s["done"] / max(1e-6, time.time() - s["started"])
-            s["rate"] = round(rate * 60)
-            s["eta"] = round((s["total"] - s["done"]) / rate) if rate else None
+        s["elapsed"] = self._eta.elapsed() if s["running"] else None
+        if s["running"] and s["phase"] == "scanning":
+            rate = self._eta.rate()
+            s["rate"] = round(rate * 60) if rate else None
+            s["eta"] = self._eta.left(s["done"], s["total"])
         return s
 
     def start(self, root: str, rescan_errors=True):
@@ -201,6 +274,7 @@ class Scanner:
             return False
         root = os.path.normpath(root)
         self._stop.clear()
+        self._eta = Eta()
         self.state.update(running=True, phase="listing", root=root, done=0, total=0, errors=0,
                           started=0.0, eta=None, message="Finding photos…")
         self._thread = threading.Thread(target=self._run, args=(root, rescan_errors), daemon=True)
@@ -228,6 +302,8 @@ class Scanner:
                 self.state["message"] = f"Finding photos… {len(todo):,} new"
             self.state.update(phase="scanning", total=len(todo), started=time.time(),
                               message=f"{len(known):,} already scanned" if known else "")
+            self._eta = Eta()
+            self._eta.update(0)
             if self._stop.is_set() or not todo:
                 return
             pending = []
@@ -249,6 +325,7 @@ class Scanner:
                         sz, mt = 0, 0
                     pending.append((p, b, g, w, h, note, sz, mt))
                     self.state["done"] += 1
+                    self._eta.update(self.state["done"])
                     if b is None:
                         self.state["errors"] += 1
                     if len(pending) >= BATCH:

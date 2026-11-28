@@ -1,4 +1,4 @@
-/* Blur Finder UI. Talks to Python through window.pywebview.api, or to the dev
+/* Photo Shoebox UI. Talks to Python through window.pywebview.api, or to the dev
    server (dev_server.py) over HTTP when opened in a normal browser. */
 "use strict";
 
@@ -14,14 +14,35 @@ const S = {
   libs: [], root: null, threshold: 100, folder: "", sort: "score", showKept: false,
   items: [], total: 0, bytes: 0, offset: 0, loading: false, done: false,
   sel: new Set(), lastIdx: null, hist: null, viewerIdx: -1, settings: {}, img: { base: "", token: "" },
+  mode: "blur", dupKind: "", groups: [], dupSum: null, sizes: new Map(),
 };
 const PAGE = 120;
+const GROUP_PAGE = 40;
+const DUP_TYPES = {
+  exact: ["Identical", "Byte-for-byte copies. The extra copies are safe to remove."],
+  same: ["Lower quality copies", "The same picture saved smaller or more compressed. The biggest, sharpest one is suggested to keep."],
+  similar: ["Similar shots", "Near-identical photos taken moments apart (bursts). Nothing is pre-selected – pick yourself."],
+  case: ["Name case clash", "Two files whose names differ only in upper/lower case. Windows shows the same file for both, so sort these out on the NAS itself."],
+};
 
 /* ---------------------------------------------------------------- helpers */
 const fmtBytes = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB";
 const fmtN = (n) => (n || 0).toLocaleString();
 const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
 const fmtDur = (s) => s == null ? "" : s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+const fmtClock = (s) => new Date(Date.now() + s * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function etaHtml(s) {
+  if (!s.running) return "";
+  if (s.phase === "listing") return `<span class="muted">Time left: counting files first…</span>`;
+  const bits = [];
+  if (s.eta != null) bits.push(`<b>About ${fmtDur(s.eta)} left</b> · done ≈ ${fmtClock(s.eta)}`);
+  else bits.push(`<span class="muted">Estimating time left…</span>`);
+  const extra = [];
+  if (s.elapsed != null) extra.push(`${fmtDur(s.elapsed)} elapsed`);
+  if (s.mbps) extra.push(`${s.mbps} MB/s`);
+  else if (s.rate) extra.push(`${fmtN(s.rate)} photos/min`);
+  return bits.join("") + (extra.length ? `<br><span class="muted">${extra.join(" · ")}</span>` : "");
+}
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 function toast(msg, action, fn, ms = 5000) {
@@ -73,7 +94,7 @@ async function loadLibs(selectRoot) {
   for (const l of S.libs) {
     const b = document.createElement("button");
     b.className = "lib" + (l.root === S.root ? " active" : "");
-    b.innerHTML = `<b>${esc(base(l.root))}</b><span>${fmtN(l.count)} photos · ${esc(l.root)}</span>`;
+    b.innerHTML = `<b>${esc(base(l.root))}</b><span>${fmtN(Math.max(l.count, l.dupe_count || 0))} photos · ${esc(l.root)}</span>`;
     b.title = l.root;
     b.onclick = () => openLib(l.root);
     nav.appendChild(b);
@@ -92,10 +113,10 @@ function showWelcome() {
 async function addFolder() {
   const root = await api.pick_folder();
   if (!root) return;
-  await api.start_scan(root);
   S.root = root;
+  if (S.mode === "dupes") await startDupScan();
+  else { await api.start_scan(root); pollScan(); }
   S.settings = await api.save_settings({ lastRoot: root });
-  pollScan();
   await openLib(root, true);
 }
 $("#addLib").onclick = addFolder;
@@ -110,9 +131,35 @@ async function openLib(root, keepScroll) {
   document.querySelectorAll(".lib").forEach((b) => b.classList.toggle("active", b.title === root));
   $("#libName").textContent = base(root);
   const lib = S.libs.find((l) => l.root === root);
-  $("#libMeta").textContent = `${root}${lib ? " · " + fmtN(lib.count) + " photos scanned" : ""}${lib && lib.errors ? " · " + fmtN(lib.errors) + " unreadable" : ""}`;
+  $("#libMeta").textContent = `${root}${lib && lib.count ? " · " + fmtN(lib.count) + " photos scored for blur" : ""}${lib && lib.errors ? " · " + fmtN(lib.errors) + " unreadable" : ""}`;
   await refresh(!keepScroll || changed);
 }
+
+/* ---------------------------------------------------------------- mode tabs */
+function setMode(m) {
+  if (m === S.mode) return;
+  S.mode = m;
+  S.sel.clear();
+  api.save_settings({ mode: m });
+  applyMode();
+  refresh(true);
+}
+function applyMode() {
+  const d = S.mode === "dupes";
+  $("#tabBlur").classList.toggle("active", !d);
+  $("#tabDupes").classList.toggle("active", d);
+  $("#blurPanel").hidden = d;
+  $("#rescan").hidden = d;
+  $("#dupExport").hidden = !d;
+  $("#actKeep").hidden = d;
+  $("#grid").classList.toggle("groups", d);
+  $("#hintLine").textContent = d
+    ? "Green = suggested keeper · Click to select · Double-click to compare full size"
+    : "Click to select · Double-click to inspect · Shift-click for a range";
+  document.querySelector('#moreMenu [data-act="import"]').hidden = d;
+}
+$("#tabBlur").onclick = () => setMode("blur");
+$("#tabDupes").onclick = () => setMode("dupes");
 
 /* ---------------------------------------------------------------- filters */
 const thr = $("#thr");
@@ -164,9 +211,20 @@ async function refresh(reset) {
   if (!S.root) return;
   const tok = ++refreshToken;
   if (reset) {
-    S.items = []; S.offset = 0; S.done = false; S.lastIdx = null;
+    S.items = []; S.groups = []; S.offset = 0; S.done = false; S.lastIdx = null;
     $("#grid").innerHTML = "";
   }
+  if (S.mode === "dupes") {
+    if (reset) S.dupSum = null;
+    const sum = await api.dupe_summary(S.root);
+    if (tok !== refreshToken) return;
+    S.dupSum = sum;
+    paintDupPanel();
+    await loadMore(tok);
+    return;
+  }
+  $("#dupPanel").hidden = true;
+  $("#dupStart").hidden = true;
   const [h] = await Promise.all([api.histogram(S.root), loadFolders()]);
   if (tok !== refreshToken) return;
   S.hist = h;
@@ -175,8 +233,25 @@ async function refresh(reset) {
 }
 
 async function loadMore(tok = refreshToken) {
-  if (S.loading || S.done || !S.root) return;
+  // a newer refresh may start while an older page is still loading; only same-refresh calls wait
+  if ((S.loading && S.loadingTok === tok) || S.done || !S.root) return;
   S.loading = true;
+  S.loadingTok = tok;
+  if (S.mode === "dupes") {
+    try {
+      if (!S.dupSum || !S.dupSum.scanned) { updateCount(); return; }  // summary not loaded yet, or never scanned
+      const r = await api.dupe_groups(S.root, S.dupKind, S.offset, GROUP_PAGE);
+      if (tok !== refreshToken) return;
+      S.total = r.total;
+      S.offset += r.groups.length;
+      S.done = r.groups.length < GROUP_PAGE;
+      renderGroups(r.groups);
+      updateCount();
+    } finally { if (S.loadingTok === tok) S.loading = false; }
+    const rv = $("#review");
+    if (!S.done && rv.scrollHeight <= rv.clientHeight + 900) loadMore(tok);
+    return;
+  }
   try {
     const r = await api.query(S.root, S.threshold, S.folder, S.showKept, S.sort, S.offset, PAGE);
     if (tok !== refreshToken) return;
@@ -187,7 +262,7 @@ async function loadMore(tok = refreshToken) {
     S.done = r.items.length < PAGE;
     renderCards(r.items, start);
     updateCount();
-  } finally { S.loading = false; }
+  } finally { if (S.loadingTok === tok) S.loading = false; }
   const rv = $("#review");
   if (!S.done && rv.scrollHeight <= rv.clientHeight + 900) loadMore(tok);
 }
@@ -211,9 +286,118 @@ function renderCards(items, start) {
   $("#grid").appendChild(frag);
 }
 
+/* ---------------------------------------------------------------- duplicates */
+function paintDupPanel() {
+  const sum = S.dupSum, scanned = sum && sum.scanned;
+  const dscan = S.dupScanning && S.dupRoot === S.root;
+  $("#dupPanel").hidden = !scanned;
+  $("#dupStart").hidden = !!scanned || dscan;
+  if (!scanned) return;
+  const t = sum.types;
+  const chips = [["", "All", Object.values(t).reduce((a, x) => a + x.groups, 0)]]
+    .concat(Object.keys(DUP_TYPES).filter((k) => t[k].groups).map((k) => [k, DUP_TYPES[k][0], t[k].groups]));
+  if (S.dupKind && !t[S.dupKind].groups) S.dupKind = "";
+  $("#dupChips").innerHTML = chips.map(([k, label, n]) =>
+    `<button class="chip ${k === S.dupKind ? "on" : ""} ${k}" data-k="${k}">${esc(label)} <span>${fmtN(n)}</span></button>`).join("");
+  const files = t.exact.files + t.same.files, bytes = t.exact.bytes + t.same.bytes;
+  $("#dupSaving").textContent = files ? `${fmtN(files)} extra copies · ${fmtBytes(bytes)}` : "no extra copies";
+  $("#dupHint").textContent = S.dupKind ? DUP_TYPES[S.dupKind][1]
+    : sum.pending ? `${fmtN(sum.pending)} photos not read yet – results grow as the scan runs.`
+    : `${fmtN(sum.scanned)} files checked. Pick a type above, or review everything.`;
+  $("#dupSuggest").disabled = !files;
+  $("#dupScan").textContent = dscan ? "Scanning…" : "↻ Scan again";
+  $("#dupScan").disabled = dscan;
+}
+$("#dupChips").onclick = (e) => {
+  const b = e.target.closest(".chip");
+  if (!b) return;
+  S.dupKind = b.dataset.k;
+  S.sel.clear();
+  refresh(true);
+};
+async function startDupScan() {
+  if (await api.start_dupe_scan(S.root)) { S.dupRoot = S.root; S.dupScanning = true; paintDupPanel(); pollDupes(); }
+}
+$("#dupScan").onclick = startDupScan;
+$("#dupStartBtn").onclick = startDupScan;
+$("#dupExport").onclick = async () => {
+  const f = await api.export_dupes(S.root);
+  if (f) toast("Saved " + base(f));
+};
+$("#dupSuggest").onclick = async () => {
+  const kinds = S.dupKind ? [S.dupKind] : ["exact", "same"];
+  if (!kinds.every((k) => k === "exact" || k === "same")) { toast("Nothing is suggested for this type – pick photos yourself."); return; }
+  const items = await api.dupe_suggested(S.root, kinds);
+  const paths = items.map((x) => x.path);
+  items.forEach((x) => { S.sel.add(x.path); S.sizes.set(x.path, x.size); });
+  document.querySelectorAll("#grid .card").forEach((c) => {
+    const it = S.items[+c.dataset.i];
+    if (it) c.classList.toggle("sel", S.sel.has(it.path));
+  });
+  updateSel();
+  toast(`Selected ${fmtN(paths.length)} extra copies – the best copy of each stays`);
+};
+
+function renderGroups(groups) {
+  const frag = document.createDocumentFragment();
+  for (const g of groups) {
+    const gi = S.groups.length;
+    S.groups.push(g);
+    const sec = document.createElement("section");
+    sec.className = "dgroup " + g.type;
+    sec.dataset.g = gi;
+    const head = `<div class="dg-head"><span class="dg-type ${g.type}">${esc(DUP_TYPES[g.type][0])}</span>
+      <span class="muted small">${g.members.length} files${g.saving ? " · " + fmtBytes(g.saving) + " to free" : ""}</span>
+      <span class="grow"></span>${g.type === "case" ? "" : `<button class="btn ghost small dg-ok" title="Hide this group – they are different photos">Not duplicates</button>`}</div>`;
+    const cards = g.members.map((m) => {
+      const i = S.items.length;
+      S.items.push(Object.assign({ group: gi }, m));
+      const isVid = m.kind === "video";
+      const dims = m.w ? `${m.w}×${m.h}` : "";
+      const tag = { best: `<span class="badge best">Keep · best</span>`, manual: `<span class="badge very">On NAS</span>`,
+        extra: "", review: "" }[m.role];
+      const ph = g.type === "case" ? `<div class="noimg">Aa</div>`
+        : `<img loading="lazy" decoding="async" alt="" src="${esc(imgUrl("thumb", m.path))}" onload="this.parentNode.classList.add('loaded')" onerror="this.parentNode.classList.add('loaded');this.outerHTML='<div class=noimg>${isVid ? "▶ video" : "no preview"}</div>'">`;
+      return `<div class="card dcard ${m.role}${S.sel.has(m.path) ? " sel" : ""}" data-i="${i}">
+        <div class="ph">${ph}</div>${tag}${m.role === "manual" ? "" : `<span class="tick"></span>`}
+        <div class="dmeta"><div class="name" title="${esc(m.rel)}">${esc(m.rel)}</div>
+        <div class="small"><b>${dims}</b>${dims ? " · " : ""}${fmtBytes(m.size)}${m.taken ? " · " + esc(m.taken.slice(0, 16).replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3")) : ""}</div>
+        <div class="small why">${esc(m.why)}${m.camera ? " · " + esc(m.camera) : ""}</div></div></div>`;
+    }).join("");
+    sec.innerHTML = head + `<div class="dg-row">${cards}</div>`;
+    frag.appendChild(sec);
+  }
+  $("#grid").appendChild(frag);
+}
+$("#grid").addEventListener("click", async (e) => {
+  const b = e.target.closest(".dg-ok");
+  if (!b) return;
+  e.stopPropagation();
+  const sec = b.closest(".dgroup"), g = S.groups[+sec.dataset.g];
+  await api.dupe_ignore([g.key]);
+  g.members.forEach((m) => S.sel.delete(m.path));
+  sec.classList.add("gone");
+  setTimeout(() => sec.remove(), 260);
+  updateSel();
+  toast("Hidden – these won't show as duplicates again");
+}, true);
+
 function updateCount() {
-  $("#empty").hidden = S.total > 0 || S.loading;
-  $("#count").textContent = S.total ? `${fmtN(S.total)} photos below cut-off · ${fmtBytes(S.bytes)}` : "";
+  // called right after a page arrives (S.total is fresh), so no loading check here
+  $("#empty").hidden = S.total > 0 || (S.mode === "dupes" && !(S.dupSum && S.dupSum.scanned));
+  if (S.mode === "dupes") {
+    $("#count").textContent = S.total ? `${fmtN(S.total)} groups` : "";
+    $("#emptyMsg").textContent = "No duplicates found here.";
+    $("#emptyHint").textContent = S.dupScanning ? "The scan is still running – more may appear." : "";
+  } else {
+    const lib = S.libs.find((l) => l.root === S.root);
+    const unscored = lib && !lib.count && !S.scanning;
+    $("#count").textContent = S.total ? `${fmtN(S.total)} photos below cut-off · ${fmtBytes(S.bytes)}` : "";
+    $("#emptyMsg").textContent = unscored ? "This folder hasn't been checked for blur yet." : "No photos below this cut-off.";
+    $("#emptyHint").textContent = unscored ? "" : "Move the slider right to include softer photos.";
+  }
+  const lib = S.libs.find((l) => l.root === S.root);
+  $("#blurStart").hidden = S.mode !== "blur" || !lib || lib.count > 0 || !!S.scanning;
   updateSel();
 }
 
@@ -238,15 +422,17 @@ $("#grid").addEventListener("dblclick", (e) => {
 function cardEl(i) { return $(`#grid .card[data-i="${i}"]`); }
 function setSel(i, on) {
   const it = S.items[i];
-  if (!it) return;
+  if (!it || it.role === "manual") return;
   on ? S.sel.add(it.path) : S.sel.delete(it.path);
+  if (on) S.sizes.set(it.path, it.size || 0);
   const c = cardEl(i);
   if (c) c.classList.toggle("sel", on);
 }
 function updateSel() {
   const n = S.sel.size;
   $("#actionbar").hidden = n === 0 || $("#review").hidden;
-  const bytes = S.items.filter((it) => S.sel.has(it.path)).reduce((a, it) => a + (it.size || 0), 0);
+  let bytes = 0;
+  S.sel.forEach((p) => { bytes += S.sizes.get(p) || 0; });
   $("#selCount").textContent = `${fmtN(n)} selected${bytes ? " · " + fmtBytes(bytes) : ""}`;
 }
 $("#selAll").onclick = () => { S.items.forEach((_, i) => setSel(i, true)); updateSel(); };
@@ -273,11 +459,19 @@ $("#actKeep").onclick = () => doKeep([...S.sel]);
 
 $("#actMove").onclick = async () => {
   const paths = [...S.sel];
-  const ok = await confirmDlg(`Move ${fmtN(paths.length)} photos?`,
+  if (S.mode === "dupes") {
+    const whole = S.groups.filter((g) => g.members.every((m) => S.sel.has(m.path)));
+    if (whole.length) {
+      toast(`${whole.length} group${whole.length > 1 ? "s have" : " has"} every copy selected – leave at least one copy of each photo.`, null, null, 8000);
+      return;
+    }
+  }
+  const ok = await confirmDlg(`Move ${fmtN(paths.length)} ${S.mode === "dupes" ? "duplicates" : "photos"}?`,
     `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Nothing is deleted – you can undo this from History, then delete the folder yourself when you're sure.</p>`,
     "Move to _ToDelete");
   if (!ok) return;
-  const r = await api.move(S.root, paths);
+  const r = S.mode === "dupes" ? await api.move_dupes(S.root, paths) : await api.move(S.root, paths);
+  if (r.refused) { toast(`Not moved: ${base(r.failed[0].path)} – ${r.failed[0].error}`, null, null, 8000); return; }
   afterMove(r, paths, "Moved");
 };
 
@@ -345,6 +539,9 @@ $("#moreMenu").onclick = async (e) => {
     if (ok) { await api.remove_library(S.root); S.root = null; await loadLibs(); }
   }
 };
+$("#blurStartBtn").onclick = async () => {
+  if (await api.start_scan(S.root)) { S.scanning = true; $("#blurStart").hidden = true; pollScan(); }
+};
 $("#rescan").onclick = async () => {
   if (await api.start_scan(S.root)) { pollScan(); toast("Scanning for new photos…"); }
 };
@@ -364,8 +561,9 @@ async function pollScan() {
     $("#scanBar").style.width = pct + "%";
     $("#scanBar").parentElement.classList.toggle("indet", s.phase === "listing");
     $("#scanMsg").textContent = s.phase === "scanning"
-      ? `${fmtN(s.done)} of ${fmtN(s.total)}${s.eta != null ? " · about " + fmtDur(s.eta) + " left" : ""}${s.errors ? " · " + s.errors + " unreadable" : ""}`
+      ? `${fmtN(s.done)} of ${fmtN(s.total)} photos${s.errors ? " · " + s.errors + " unreadable" : ""}`
       : s.message;
+    $("#scanEta").innerHTML = etaHtml(s);
     const btn = $("#scanStop");
     btn.textContent = s.running ? "Pause" : "Resume";
     btn.onclick = async () => {
@@ -377,7 +575,7 @@ async function pollScan() {
   }
   if (s.running) {
     // refresh the grid now and then so results appear while scanning
-    if (s.root === S.root && s.done && s.done % 5 === 0 && Date.now() - (S.lastLive || 0) > 6000) {
+    if (S.mode === "blur" && s.root === S.root && s.done && s.done % 5 === 0 && Date.now() - (S.lastLive || 0) > 6000) {
       S.lastLive = Date.now();
       const atTop = $("#review").scrollTop < 200;
       if (atTop && !S.sel.size) refresh(true);
@@ -386,8 +584,50 @@ async function pollScan() {
   } else if (S.wasRunning) {
     toast(s.message || "Scan finished");
     await loadLibs(s.root);
+    if (S.mode === "blur" && s.root === S.root) refresh(true);
   }
   S.wasRunning = s.running;
+}
+
+let dpollT;
+async function pollDupes() {
+  clearTimeout(dpollT);
+  const s = await api.dupe_status();
+  const card = $("#dupCard");
+  S.dupScanning = s.running;
+  S.dupRoot = s.root;
+  if (s.running || s.phase === "stopped") {
+    card.hidden = false;
+    const pct = s.bytes_total ? Math.floor((s.bytes_done / s.bytes_total) * 100) : 0;
+    $("#dupTitle").textContent = s.running ? (s.phase === "listing" ? "Finding files" : "Finding duplicates") : "Duplicates paused";
+    $("#dupPct").textContent = s.phase === "scanning" ? pct + "%" : "";
+    $("#dupBar").style.width = pct + "%";
+    $("#dupBar").parentElement.classList.toggle("indet", s.phase === "listing");
+    $("#dupMsg").textContent = s.phase === "scanning"
+      ? `${fmtN(s.done)} of ${fmtN(s.total)} files · ${fmtBytes(s.bytes_done)} of ${fmtBytes(s.bytes_total)}${s.errors ? " · " + s.errors + " unreadable" : ""}`
+      : s.message;
+    $("#dupEta").innerHTML = etaHtml(s);
+    const btn = $("#dupStop");
+    btn.textContent = s.running ? "Pause" : "Resume";
+    btn.onclick = async () => {
+      if (s.running) await api.stop_dupe_scan(); else { await api.start_dupe_scan(s.root); }
+      setTimeout(pollDupes, 300);
+    };
+  } else card.hidden = true;
+  if (s.running) {
+    // show groups as they appear, without disturbing a review in progress
+    if (S.mode === "dupes" && s.root === S.root && Date.now() - (S.lastDLive || 0) > 15000
+        && $("#review").scrollTop < 200 && !S.sel.size) {
+      S.lastDLive = Date.now();
+      refresh(true);
+    }
+    dpollT = setTimeout(pollDupes, 1000);
+  } else if (S.dWasRunning) {
+    toast(s.message || "Duplicate scan finished");
+    await loadLibs(s.root);
+    if (S.mode === "dupes") refresh(true);
+  }
+  S.dWasRunning = s.running;
 }
 
 /* ---------------------------------------------------------------- viewer */
@@ -398,7 +638,10 @@ async function openViewer(i) {
   S.viewerIdx = i;
   $("#viewer").hidden = false;
   $("#vName").textContent = it.rel;
-  $("#vMeta").textContent = `Sharpness ${Math.round(it.score)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.status === "keep" ? " · kept" : ""}`;
+  $("#vMeta").textContent = S.mode === "dupes"
+    ? `${it.w ? it.w + "×" + it.h + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + it.taken : ""} · ${it.role === "best" ? "suggested keeper" : it.why}`
+    : `Sharpness ${Math.round(it.score)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.status === "keep" ? " · kept" : ""}`;
+  $("#vKeep").hidden = S.mode === "dupes";
   $("#vSel").textContent = S.sel.has(it.path) ? "Selected ✓" : "Select for removal";
   setZoom(false);
   const img = $("#vImg");
@@ -460,12 +703,12 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { closeViewer(); if (S.needsRefresh) { S.needsRefresh = false; refresh(true); } }
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "ArrowLeft") step(-1);
-    else if (e.key.toLowerCase() === "k") viewerKeep();
+    else if (e.key.toLowerCase() === "k" && S.mode !== "dupes") viewerKeep();
     else if (e.key.toLowerCase() === "d") viewerSel();
     else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); setZoom(!zoomed); }
     return;
   }
-  if (e.key.toLowerCase() === "k" && S.sel.size) doKeep([...S.sel]);
+  if (e.key.toLowerCase() === "k" && S.sel.size && S.mode !== "dupes") doKeep([...S.sel]);
   if (e.key === "Escape" && S.sel.size) $("#selNone").click();
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !$("#review").hidden) { e.preventDefault(); $("#selAll").click(); }
 });
@@ -480,14 +723,19 @@ async function boot() {
   thr.value = S.threshold;
   showThr();
   $("#ver").textContent = "v" + S.settings.version;
+  const shot = new URLSearchParams(location.search).get("shot");
+  S.mode = shot === "dupes" ? "dupes" : shot ? "blur" : S.settings.mode === "dupes" ? "dupes" : "blur";
+  if (shot === "dupes") S.dupKind = "same";
+  applyMode();
   await pollScan();
+  await pollDupes();
   await loadLibs();
   loadHistory();
-  // dev-only: ?dev&shot=select|viewer sets up a state for README screenshots
-  const shot = new URLSearchParams(location.search).get("shot");
+  // dev-only: ?dev&shot=select|viewer|dupes sets up a state for README screenshots
   if (shot) setTimeout(() => {
     if (shot === "select") { [1, 2, 4, 5, 6].forEach((i) => setSel(i, true)); updateSel(); }
     if (shot === "viewer") openViewer(3);
+    if (shot === "dupes") $("#dupSuggest").click();
   }, 600);
 }
 if (new URLSearchParams(location.search).has("dev")) boot();

@@ -1,4 +1,4 @@
-"""Blur Finder desktop window: pywebview shell + a JS-callable API."""
+"""Photo Shoebox desktop window: pywebview shell + a JS-callable API."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import sys
 
 import webview
 
-from . import __version__, engine
+from . import __version__, dupes, engine
 from .images import ImageServer
 
 
@@ -21,6 +21,8 @@ class Api:
     def __init__(self):
         self._lib = engine.Library()
         self._scanner = engine.Scanner(self._lib)
+        self._dscanner = dupes.DupeScanner(self._lib)
+        self._dupes = dupes.DupeIndex(self._lib)
         self._thumbs = engine.ThumbCache()
         self._window: webview.Window | None = None
         self._images: ImageServer | None = None
@@ -75,6 +77,67 @@ class Api:
     def scan_status(self):
         return self._scanner.status()
 
+    # -- duplicates
+    def start_dupe_scan(self, root):
+        return self._dscanner.start(root)
+
+    def stop_dupe_scan(self):
+        self._dscanner.stop()
+        return True
+
+    def dupe_status(self):
+        return self._dscanner.status()
+
+    def dupe_summary(self, root):
+        return self._dupes.summary(root)
+
+    def dupe_groups(self, root, kind="", offset=0, limit=40):
+        return self._dupes.page(root, kind, int(offset), int(limit))
+
+    def dupe_suggested(self, root, kinds=("exact", "same")):
+        return self._dupes.suggested(root, tuple(kinds))  # [{path, size}]
+
+    def dupe_ignore(self, keys):
+        self._dupes.ignore(list(keys))
+        return True
+
+    def export_dupes(self, root):
+        import csv
+
+        r = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename="duplicates.csv",
+                                            file_types=("CSV files (*.csv)",))
+        if not r:
+            return None
+        out = r if isinstance(r, str) else r[0]
+        with open(out, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["group", "type", "suggestion", "path", "width", "height", "bytes", "taken", "camera", "why"])
+            for i, g in enumerate(self._dupes.groups(root), 1):
+                for m in g["members"]:
+                    w.writerow([i, g["type"], {"best": "keep", "extra": "remove", "review": "check",
+                                               "manual": "on the NAS"}[m["role"]], m["path"], m["w"], m["h"],
+                                m["size"], m["taken"] or "", m["camera"] or "", m["why"]])
+        return out
+
+    def move_dupes(self, root, paths):
+        """Like move, but refuses anything that would remove every copy of a picture
+        or touch a case-clash file."""
+        want = set(paths)
+        bad = []
+        for g in self._dupes.groups(root):
+            ps = [m["path"] for m in g["members"]]
+            hit = want.intersection(ps)
+            if not hit:
+                continue
+            if g["type"] == "case":
+                bad += sorted(hit)
+            elif len(hit) == len(ps):
+                bad.append(sorted(hit)[0])
+        if bad:
+            return {"moved": 0, "batch": None, "refused": True,
+                    "failed": [{"path": p, "error": "would remove every copy, or is a case-clash file"} for p in bad]}
+        return engine.move_to_todelete(self._lib, root, paths)
+
     # -- review
     def histogram(self, root):
         return self._lib.histogram(root)
@@ -122,12 +185,12 @@ class Api:
         return True
 
 
-def headless_scan(folder: str) -> int:
-    """BlurFinder.exe --scan <folder>: scan without opening a window (e.g. a scheduled task)."""
+def headless_scan(folder: str, dupe=False) -> int:
+    """PhotoShoebox.exe --scan|--dupes <folder>: scan without opening a window (e.g. a scheduled task)."""
     import time
 
     lib = engine.Library()
-    sc = engine.Scanner(lib)
+    sc = dupes.DupeScanner(lib) if dupe else engine.Scanner(lib)
     sc.start(folder)
     while sc.status()["running"]:
         time.sleep(0.5)
@@ -140,9 +203,11 @@ def headless_scan(folder: str) -> int:
 def main():
     if "--scan" in sys.argv:
         sys.exit(headless_scan(sys.argv[sys.argv.index("--scan") + 1]))
+    if "--dupes" in sys.argv:
+        sys.exit(headless_scan(sys.argv[sys.argv.index("--dupes") + 1], dupe=True))
     api = Api()
     window = webview.create_window(
-        "Blur Finder", url=resource("ui", "index.html"), js_api=api,
+        "Photo Shoebox", url=resource("ui", "index.html"), js_api=api,
         width=1320, height=860, min_size=(820, 560), background_color="#16161a",
     )
     api._window = window

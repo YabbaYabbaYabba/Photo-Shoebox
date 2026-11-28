@@ -12,9 +12,9 @@ ROOT_DIR = os.path.dirname(HERE)
 
 
 def run(tmp):
-    os.environ["BLURFINDER_DATA"] = os.path.join(tmp, "data")
+    os.environ["SHOEBOX_DATA"] = os.path.join(tmp, "data")
     sys.path.insert(0, ROOT_DIR)
-    from blurfinder import engine
+    from photoshoebox import engine
 
     photos = os.path.join(tmp, "Holiday Photos")
     subprocess.run([sys.executable, os.path.join(ROOT_DIR, "tools", "make_demo.py"), photos], check=True)
@@ -59,11 +59,36 @@ def run(tmp):
     return blurry["total"], [round(i["score"]) for i in blurry["items"]]
 
 
+def test_migrate_from_blur_finder():
+    sys.path.insert(0, ROOT_DIR)
+    from photoshoebox import engine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "BlurFinder"))
+        old = engine.Library(os.path.join(tmp, "BlurFinder", "library.db"))
+        old.add(r"X:\Photos", [(r"X:\Photos\a.jpg", 12.0, 10.0, 100, 80, "", 1, 1)])
+        old.db.close()
+        saved = os.environ.pop("SHOEBOX_DATA", None), os.environ.get("LOCALAPPDATA")
+        os.environ["LOCALAPPDATA"] = tmp
+        try:
+            d = engine.data_dir()
+            lib = engine.Library(os.path.join(d, "library.db"))
+            assert d == os.path.join(tmp, "PhotoShoebox")
+            assert lib.roots()[0]["count"] == 1
+            lib.db.close()
+            assert os.path.isfile(os.path.join(tmp, "BlurFinder", "library.db"))  # old copy left alone
+        finally:
+            if saved[0]:
+                os.environ["SHOEBOX_DATA"] = saved[0]
+            os.environ["LOCALAPPDATA"] = saved[1] or ""
+
+
 def test_engine():
     with tempfile.TemporaryDirectory() as tmp:
         run(tmp)
 
 
 if __name__ == "__main__":
+    test_migrate_from_blur_finder()
     with tempfile.TemporaryDirectory() as tmp:
         print("OK", run(tmp))

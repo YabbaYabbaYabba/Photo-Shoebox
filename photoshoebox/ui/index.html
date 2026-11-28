@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Blur Finder</title>
+<title>Photo Shoebox</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
   <aside class="side">
     <div class="brand">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="16" cy="16" r="7" fill="currentColor" opacity=".35"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
-      <span>Blur Finder</span>
+      <span>Photo Shoebox</span>
     </div>
 
     <div class="section-title">Folders</div>
@@ -22,8 +22,19 @@
       <div class="scan-head"><span id="scanTitle">Scanning</span><span id="scanPct"></span></div>
       <div class="bar"><i id="scanBar"></i></div>
       <div id="scanMsg" class="muted small"></div>
+      <div id="scanEta" class="eta"></div>
       <div class="row gap">
         <button id="scanStop" class="btn small">Pause</button>
+      </div>
+    </div>
+
+    <div id="dupCard" class="scan-card" hidden>
+      <div class="scan-head"><span id="dupTitle">Finding duplicates</span><span id="dupPct"></span></div>
+      <div class="bar"><i id="dupBar"></i></div>
+      <div id="dupMsg" class="muted small"></div>
+      <div id="dupEta" class="eta"></div>
+      <div class="row gap">
+        <button id="dupStop" class="btn small">Pause</button>
       </div>
     </div>
 
@@ -40,8 +51,8 @@
     <section id="welcome" class="welcome" hidden>
       <div class="welcome-inner">
         <div class="hero-icon"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="16" cy="16" r="7" fill="currentColor" opacity=".3"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg></div>
-        <h1>Find your blurry photos</h1>
-        <p>Pick a photo folder – on this PC or on a NAS. Blur Finder scores every photo for sharpness, then shows you the blurriest so you decide what goes. Nothing is deleted without you.</p>
+        <h1>Find blurry and duplicate photos</h1>
+        <p>Pick a photo folder – on this PC or on a NAS. Photo Shoebox scores every photo for sharpness and finds copies of the same picture, then shows them to you so you decide what goes. Nothing is deleted without you.</p>
         <button id="welcomeAdd" class="btn primary big">Choose a folder</button>
         <ul class="facts">
           <li><b>Private</b> runs only on this PC</li>
@@ -57,8 +68,13 @@
           <h2 id="libName"></h2>
           <div class="muted small" id="libMeta"></div>
         </div>
+        <div class="tabs" role="tablist">
+          <button id="tabBlur" class="tab active" role="tab">Blurry</button>
+          <button id="tabDupes" class="tab" role="tab">Duplicates</button>
+        </div>
         <div class="tb-actions">
           <button id="rescan" class="btn small" title="Scan for new photos">↻ Scan for new</button>
+          <button id="dupExport" class="btn small" title="Save the duplicate list as a CSV file" hidden>Export list…</button>
           <button id="more" class="btn small" title="More">⋯</button>
           <div id="moreMenu" class="menu" hidden>
             <button data-act="open">Open folder</button>
@@ -70,7 +86,25 @@
         </div>
       </header>
 
-      <div class="filters">
+      <div id="dupPanel" class="filters dup-panel" hidden>
+        <div>
+          <div class="strict-top">Duplicates <span class="pill" id="dupSaving"></span></div>
+          <div class="chips" id="dupChips"></div>
+          <div class="muted small" id="dupHint"></div>
+        </div>
+        <div class="fgroup">
+          <button id="dupScan" class="btn">Find duplicates</button>
+          <button id="dupSuggest" class="btn primary">Select suggested</button>
+        </div>
+      </div>
+      <div id="dupStart" class="empty" hidden>
+        <div class="empty-big">⧉</div>
+        <div>Find copies of the same photo in this folder – identical files, smaller or re-saved copies, and burst shots.</div>
+        <div class="muted small">Every photo is read once, so a big NAS library takes a while – the time left is shown as it goes, and you can pause any time.</div>
+        <p><button id="dupStartBtn" class="btn primary big">Find duplicates</button></p>
+      </div>
+
+      <div id="blurPanel" class="filters">
         <div class="strict">
           <div class="strict-top">
             <label for="thr">Blur cut-off</label>
@@ -89,7 +123,7 @@
 
       <div class="countline">
         <span id="count"></span>
-        <span class="muted small">Click to select · Double-click to inspect · Shift-click for a range</span>
+        <span class="muted small" id="hintLine">Click to select · Double-click to inspect · Shift-click for a range</span>
         <span class="grow"></span>
         <button id="selAll" class="btn ghost small">Select page</button>
         <button id="selNone" class="btn ghost small">Clear</button>
@@ -99,8 +133,9 @@
       <div id="sentinel" class="sentinel"></div>
       <div id="empty" class="empty" hidden>
         <div class="empty-big">✓</div>
-        <div>No photos below this cut-off.</div>
-        <div class="muted small">Move the slider right to include softer photos.</div>
+        <div id="emptyMsg">No photos below this cut-off.</div>
+        <div class="muted small" id="emptyHint">Move the slider right to include softer photos.</div>
+        <p id="blurStart" hidden><button id="blurStartBtn" class="btn primary big">Check for blur</button></p>
       </div>
     </section>
 
