@@ -52,5 +52,7 @@ jobs:
             gh release upload "$TAG" dist/PhotoShoebox.exe --clobber
             gh release edit "$TAG" --draft=false --latest
           else
-            gh release create "$TAG" dist/PhotoShoebox.exe --title "Photo Shoebox ${TAG#v}" --generate-notes
+            notes=".github/release-notes/$TAG.md"
+            if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+            gh release create "$TAG" dist/PhotoShoebox.exe --title "Photo Shoebox ${TAG#v}" --latest "$@"
           fi
