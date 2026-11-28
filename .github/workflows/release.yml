@@ -1,0 +1,56 @@
+name: Release
+
+# Builds PhotoShoebox.exe on Windows and attaches it to the GitHub release for the tag.
+# Push a tag like v1.3.0 (or run it by hand from the Actions tab with a tag name).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.3.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Test
+        run: |
+          python tests/test_engine.py
+          python tests/test_dupes.py
+          python tests/test_videos.py
+          python tests/test_clutter.py
+
+      - name: Build exe
+        run: pyinstaller PhotoShoebox.spec
+
+      - name: Attach to release
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/PhotoShoebox.exe --clobber
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" dist/PhotoShoebox.exe --title "Photo Shoebox ${TAG#v}" --generate-notes
+          fi
