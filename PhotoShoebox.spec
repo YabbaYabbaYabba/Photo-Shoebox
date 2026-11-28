@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [("photoshoebox/ui", "ui")]
 binaries, hidden = [], []
-for pkg in ("webview", "pillow_heif"):
+for pkg in ("webview", "pillow_heif", "imageio_ffmpeg"):  # imageio_ffmpeg: ffmpeg.exe for video previews
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hidden += h
 

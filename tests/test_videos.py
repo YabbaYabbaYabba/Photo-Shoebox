@@ -88,6 +88,32 @@ def run(tmp):
         raise AssertionError("served without the token")
     except urllib.error.HTTPError as e:
         assert e.code == 403
+    # codec from the header: OpenCV writes MPEG-4 Part 2, which the built-in player can't
+    # show, so the viewer goes straight to a converted preview
+    assert engine.mp4_video_codec(p) == "mp4v"
+    assert engine.mp4_video_codec(os.path.join(root, "2024", "IMG_0001.JPG")) is None
+    if engine.ffmpeg_exe():
+        from photoshoebox.app import Api
+
+        probe = Api().video_probe(p)
+        assert probe["codec"] == "mp4v" and not probe["native"] and probe["convert"], probe
+        # the converted preview is a playable H.264 MP4, also when started part-way in
+        for ss in ("0", "6"):
+            with urllib.request.urlopen(url + "&tx=1&ss=" + ss) as r:
+                assert r.status == 200 and r.headers["Content-Type"] == "video/mp4"
+                data = r.read()
+            assert data[4:8] == b"ftyp", data[:16]
+            out = os.path.join(tmp, f"preview{ss}.mp4")
+            with open(out, "wb") as f:
+                f.write(data)
+            cap = cv2.VideoCapture(out)
+            ok, frame = cap.read()
+            n = 0
+            while cap.read()[0]:
+                n += 1
+            cap.release()
+            assert ok and frame.shape[:2] == (120, 160), (ok, None if frame is None else frame.shape)
+            assert (n > 100) if ss == "0" else (30 < n < 80), (ss, n)  # 12 s at 10 fps; from 6 s about half
     lib.db.close()
     return s
 

@@ -163,6 +163,18 @@ class Api:
     def video_items(self, root, cat="", sort="size", offset=0, limit=120):
         return self._videos.page(root, cat, sort, int(offset), int(limit))
 
+    def video_probe(self, path):
+        """What the viewer needs before playing: the video codec, its length, and
+        whether a converted preview can be made when the built-in player can't show it."""
+        ext = os.path.splitext(path)[1].lower()
+        codec = engine.mp4_video_codec(path) if ext in (".mp4", ".mov", ".m4v", ".3gp") else None
+        dur = engine.mp4_duration(path) if codec else None
+        return {"codec": codec, "hevc": codec in engine.HEVC_CODES, "dur": dur,
+                # worth trying in the built-in player first (.avi, .wmv, .mts never play there)
+                "native": ext in (".mp4", ".mov", ".m4v", ".3gp", ".mkv", ".webm")
+                and codec not in ("mp4v", "s263", "h263", "jpeg", "mjpa", "mjpb"),
+                "convert": engine.ffmpeg_exe() is not None}
+
     def open_file(self, path):
         """Open a video in the default player when the built-in one can't play it."""
         if os.path.isfile(path) and engine.is_video(path):

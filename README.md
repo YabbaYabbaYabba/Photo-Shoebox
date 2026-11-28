@@ -15,7 +15,7 @@
 - **Nothing is deleted** — selected photos move to a `_ToDelete` folder inside the library, keeping their sub-folders, with a progress bar and time left for big batches (Stop at any time; what was moved so far stays in History). Every move can be undone from History. When you're sure, **⋯ → Empty _ToDelete folder…** deletes it for good, also with a progress bar (or use the Recycle Bin option for local folders).
 - **Keep** — mark photos you want to keep (e.g. a plain blue sky that only *looks* soft) and they won't show up again.
 - **Private** — runs only on your PC. No account, no internet, no uploads.
-- Light and dark mode.
+- macOS-style look – translucent sidebar, segmented tabs, glass controls – in light and dark mode.
 
 ![Inspecting a photo](docs/viewer.jpg)
 
@@ -60,7 +60,7 @@ Videos usually take most of the space in a phone backup. The **Videos** tab list
 | Live Photo clips | the 2–3 second movie an iPhone saves next to a Live Photo (`IMG_1234.MOV` beside `IMG_1234.HEIC`); the photo itself stays |
 | Large | over 300 MB |
 
-Double-click to **play** a video before deciding (`Space` pauses). Formats the built-in player can't handle – e.g. iPhone HEVC on a PC without the HEVC extension – get an **Open in video player** button. Lengths are read from each video's header during the duplicate scan, so it's quick even on a NAS; libraries scanned with an older version show a **Read video lengths** button.
+Double-click to **play** a video before deciding: `Space` plays and pauses, `M` mutes, drag the bar to jump. Videos the built-in player can't show – iPhone HEVC on a PC without the HEVC extension (where it used to play only the sound), and `.avi`, `.wmv`, `.mts` – are converted on the fly to a 1280 px H.264 preview with the bundled ffmpeg and marked *Preview converted for playback*. The original file isn't touched. If even that fails, there's an **Open in video player** button. Lengths are read from each video's header during the duplicate scan, so it's quick even on a NAS; libraries scanned with an older version show a **Read video lengths** button.
 
 ## Download
 
@@ -117,7 +117,7 @@ pyinstaller PhotoShoebox.spec
 
 ## Built with
 
-Python · OpenCV · Pillow + pillow-heif · pywebview (Edge WebView2) · plain HTML/CSS/JS
+Python · OpenCV · Pillow + pillow-heif · ffmpeg (imageio-ffmpeg) · pywebview (Edge WebView2) · plain HTML/CSS/JS
 
 ## License
 

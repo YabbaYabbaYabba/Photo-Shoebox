@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Photo Shoebox</title>
+<meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -16,7 +17,7 @@
 
     <div class="section-title">Folders</div>
     <nav id="libs" class="libs"></nav>
-    <button id="addLib" class="btn ghost wide"><span class="i">＋</span> Add folder</button>
+    <button id="addLib" class="btn ghost wide"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Add folder</button>
 
     <div id="scanCard" class="scan-card" hidden>
       <div class="scan-head"><span id="scanTitle">Scanning</span><span id="scanPct"></span></div>
@@ -42,7 +43,7 @@
     <div id="history" class="history"><div class="muted small">Nothing moved yet.</div></div>
 
     <div class="side-foot">
-      <button id="themeBtn" class="btn ghost small" title="Switch theme">◐ Theme</button>
+      <button id="themeBtn" class="btn ghost small" title="Switch theme: system, light, dark"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg> Appearance</button>
       <span id="ver" class="muted small"></span>
     </div>
   </aside>
@@ -75,9 +76,9 @@
           <button id="tabVideos" class="tab" role="tab" title="Short clips, Live Photo clips and the biggest videos">Videos</button>
         </div>
         <div class="tb-actions">
-          <button id="rescan" class="btn small" title="Scan for new photos">↻ Scan for new</button>
+          <button id="rescan" class="btn small" title="Scan for new photos"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4.5h-4.5"/></svg> Scan for new</button>
           <button id="dupExport" class="btn small" title="Save the duplicate list as a CSV file" hidden>Export list…</button>
-          <button id="more" class="btn small" title="More">⋯</button>
+          <button id="more" class="btn small icon-only" title="More"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg></button>
           <div id="moreMenu" class="menu" hidden>
             <button data-act="open">Open folder</button>
             <button data-act="opentd">Open _ToDelete folder</button>
@@ -187,14 +188,26 @@
     <div class="v-btns">
       <button id="vZoom" class="btn small">100%</button>
       <button id="vReveal" class="btn small">Show in Explorer</button>
-      <button id="vClose" class="btn small" title="Close (Esc)">✕</button>
+      <button id="vClose" class="btn small icon-only round" title="Close (Esc)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
   </div>
-  <div id="vStage" class="v-stage"><img id="vImg" alt=""><video id="vVid" controls hidden></video>
-    <div id="vNoPlay" class="v-noplay" hidden><div>This video's format can't be played here.</div><button id="vOpen" class="btn">Open in video player</button></div>
-    <div id="vLoading" class="spinner"></div></div>
-  <button class="v-nav prev" id="vPrev" title="Previous (←)">‹</button>
-  <button class="v-nav next" id="vNext" title="Next (→)">›</button>
+  <div id="vStage" class="v-stage"><img id="vImg" alt=""><video id="vVid" playsinline preload="auto" hidden></video>
+    <div id="vNoPlay" class="v-noplay" hidden>
+      <div class="v-noplay-title">This video can't be played here</div>
+      <div class="v-noplay-why" id="vNoPlayWhy"></div>
+      <button id="vOpen" class="btn primary">Open in video player</button>
+    </div>
+    <div id="vLoading" class="spinner"></div>
+    <div id="vNote" class="v-note" hidden title="The original file isn't changed">Preview converted for playback</div>
+    <div id="vCtl" class="v-ctl" hidden>
+      <button id="vPlay" class="v-ic" title="Play (Space)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path class="i-play" d="M8 5.5v13a.8.8 0 0 0 1.2.7l10.4-6.5a.8.8 0 0 0 0-1.4L9.2 4.8a.8.8 0 0 0-1.2.7z" fill="currentColor" stroke="none"/><g class="i-pause" fill="currentColor" stroke="none"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></g></svg></button>
+      <span id="vCur" class="v-time">0:00</span>
+      <div id="vScrub" class="v-scrub" title="Drag to seek"><div class="v-track"><i id="vBuf"></i><i id="vFill"></i></div><div id="vKnob" class="v-knob"></div></div>
+      <span id="vLeft" class="v-time end"></span>
+      <button id="vMute" class="v-ic small" title="Mute (M)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" stroke="none"/><path class="i-wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/><path class="i-x" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>
+    </div></div>
+  <button class="v-nav prev" id="vPrev" title="Previous (←)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <button class="v-nav next" id="vNext" title="Next (→)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
   <div class="v-bottom">
     <button id="vKeep" class="btn">Keep <kbd>K</kbd></button>
     <button id="vSel" class="btn primary">Select for removal <kbd>D</kbd></button>

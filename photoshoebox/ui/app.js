@@ -860,16 +860,7 @@ async function openViewer(i) {
   $("#vZoom").hidden = isVid;
   $("#vStage").classList.toggle("video", isVid);
   if (isVid) {
-    $("#vLoading").hidden = false;
-    vid.onloadeddata = () => { if (S.viewerIdx === i) $("#vLoading").hidden = true; };
-    vid.onerror = () => {
-      if (S.viewerIdx !== i) return;
-      $("#vLoading").hidden = true;
-      vid.hidden = true;
-      $("#vNoPlay").hidden = false;  // e.g. HEVC without the Windows HEVC extension
-    };
-    vid.src = imgUrl("video", it.path);
-    vid.play().catch(() => {});
+    playVideo(it, i);
     return;
   }
   $("#vLoading").hidden = false;
@@ -880,13 +871,180 @@ async function openViewer(i) {
   };
   img.src = imgUrl("full", it.path);
 }
+/* ---------------------------------------------------------------- video player
+   The built-in player (Edge WebView2) often plays only the sound of iPhone HEVC
+   videos: there's no error, the picture just never appears. So each video is checked
+   before and while it plays, and anything that can't be shown is converted on the fly
+   (H.264, via ffmpeg) and streamed instead. Seeking in a converted video restarts the
+   conversion at that point, so P.off is where the current stream starts. */
+const P = { seq: 0, sid: 0, it: null, tx: false, off: 0, dur: 0, probe: null, dog: 0, hide: 0, dragging: false };
+const HEVC_TYPE = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+const fmtT = (s) => {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`;
+};
+const vNow = () => P.off + ($("#vVid").currentTime || 0);
+const vDur = () => P.dur || (isFinite($("#vVid").duration) ? $("#vVid").duration : 0);
+
+async function playVideo(it, i) {
+  const seq = ++P.seq, vid = $("#vVid");
+  Object.assign(P, { it, tx: false, off: 0, dur: it.dur || 0, probe: null });
+  $("#vLoading").hidden = false;
+  $("#vCtl").hidden = false;
+  $("#vNote").hidden = true;
+  paintCtl();
+  let probe = { native: true, hevc: false, convert: false, dur: null };
+  try { probe = Object.assign(probe, await api.video_probe(it.path)); } catch (e) { /* dev server without the API */ }
+  if (seq !== P.seq || S.viewerIdx !== i) return;
+  P.probe = probe;
+  if (probe.dur) P.dur = probe.dur;
+  const cantShow = !probe.native || (probe.hevc && !vid.canPlayType(HEVC_TYPE));
+  if (cantShow && probe.convert) startConvert(0, seq);
+  else if (cantShow && !probe.native) noPlay();
+  else startNative(seq);
+}
+
+function startNative(seq) {
+  const vid = $("#vVid");
+  P.tx = false; P.off = 0;
+  hookVideo(seq);
+  vid.src = imgUrl("video", P.it.path);
+  vid.play().catch(() => {});
+}
+
+function startConvert(at, seq = P.seq) {
+  const vid = $("#vVid"), wasPaused = P.tx && vid.paused && vid.currentTime > 0;
+  P.tx = true; P.off = Math.max(0, Math.min(at, Math.max(0, vDur() - 0.5)));
+  $("#vLoading").hidden = false;
+  $("#vNote").hidden = false;
+  hookVideo(seq);
+  vid.src = imgUrl("video", P.it.path) + "&tx=1&ss=" + P.off.toFixed(2);
+  if (!wasPaused) vid.play().catch(() => {});
+}
+
+function hookVideo(seq) {
+  const vid = $("#vVid");
+  clearTimeout(P.dog);
+  const sid = ++P.sid, mine = () => seq === P.seq && sid === P.sid;  // this video and this stream
+  vid.onloadeddata = () => { if (mine()) $("#vLoading").hidden = true; };
+  // the sound plays but there's no picture: the video track can't be decoded
+  vid.onloadedmetadata = () => { if (mine() && !vid.videoWidth) cantPlay(); };
+  vid.onplaying = () => {
+    if (!mine()) return;
+    $("#vLoading").hidden = true;
+    clearTimeout(P.dog);
+    P.dog = setTimeout(() => {
+      const q = vid.getVideoPlaybackQuality ? vid.getVideoPlaybackQuality() : null;
+      if (mine() && !vid.paused && (!vid.videoWidth || (q && q.totalVideoFrames === 0))) cantPlay();
+    }, 1500);
+    paintCtl();
+  };
+  vid.onwaiting = () => { if (mine()) $("#vLoading").hidden = false; };
+  vid.onpause = vid.onplay = vid.onvolumechange = () => paintCtl();
+  vid.ontimeupdate = vid.onprogress = vid.ondurationchange = () => { if (!P.dragging) paintCtl(); };
+  vid.onended = () => { paintCtl(); showCtl(); };
+  vid.onseeked = () => paintCtl();
+  vid.onerror = () => { if (mine() && vid.getAttribute("src")) cantPlay(); };
+}
+
+function cantPlay() {
+  if (!P.tx && P.probe && P.probe.convert) startConvert(vNow());
+  else noPlay();
+}
+
+function noPlay() {
+  const vid = $("#vVid");
+  clearTimeout(P.dog);
+  vid.onerror = null;
+  vid.pause();
+  vid.removeAttribute("src");
+  vid.load();
+  vid.hidden = true;
+  $("#vCtl").hidden = $("#vNote").hidden = $("#vLoading").hidden = true;
+  $("#vNoPlayWhy").textContent = P.probe && P.probe.hevc
+    ? "It's an HEVC (H.265) video, as iPhones record, and this PC can't show those here."
+    : "Its format isn't supported by the built-in player.";
+  $("#vNoPlay").hidden = false;
+}
+
 function stopVideo() {
   const v = $("#vVid");
-  v.onerror = v.onloadeddata = null;
+  P.seq++;
+  clearTimeout(P.dog);
+  v.onerror = v.onloadeddata = v.onloadedmetadata = v.onplaying = v.onwaiting = null;
   v.pause();
   v.removeAttribute("src");
-  v.load();  // releases the stream from the NAS
+  v.load();  // releases the stream from the NAS and stops any conversion
+  $("#vCtl").hidden = $("#vNote").hidden = true;
 }
+
+function togglePlay() {
+  const v = $("#vVid");
+  if (v.hidden || !v.getAttribute("src")) return;
+  if (v.ended && P.tx) { startConvert(0); return; }
+  if (v.paused) v.play().catch(() => {}); else v.pause();
+}
+
+function seekTo(t) {
+  const v = $("#vVid"), d = vDur();
+  t = Math.max(0, d ? Math.min(t, d) : t);
+  if (!P.tx) { v.currentTime = t; return; }
+  const rel = t - P.off, b = v.buffered;
+  for (let k = 0; k < b.length; k++) if (rel >= b.start(k) && rel <= b.end(k)) { v.currentTime = rel; return; }
+  startConvert(t);  // not converted yet - start again from there
+}
+
+function paintCtl(at) {
+  const v = $("#vVid"), d = vDur(), now = at != null ? at : vNow();
+  const f = d ? Math.min(1, now / d) : 0;
+  let buf = 0;
+  if (v.buffered && v.buffered.length) buf = P.off + v.buffered.end(v.buffered.length - 1);
+  $("#vFill").style.width = (f * 100) + "%";
+  $("#vKnob").style.left = (f * 100) + "%";
+  $("#vBuf").style.width = (d ? Math.min(100, (buf / d) * 100) : 0) + "%";
+  $("#vCur").textContent = fmtT(now);
+  $("#vLeft").textContent = d ? "−" + fmtT(d - now) : "";
+  const playing = !v.paused && !v.ended;
+  $("#vPlay").classList.toggle("playing", playing);
+  $("#vPlay").title = playing ? "Pause (Space)" : "Play (Space)";
+  $("#vMute").classList.toggle("muted", v.muted);
+  $("#viewer").classList.toggle("playing", playing);
+}
+
+function showCtl() {
+  $("#viewer").classList.remove("idle");
+  clearTimeout(P.hide);
+  P.hide = setTimeout(() => {
+    const v = $("#vVid");
+    if (!v.paused && !P.dragging) $("#viewer").classList.add("idle");
+  }, 2500);
+}
+
+$("#vPlay").onclick = togglePlay;
+$("#vMute").onclick = () => { const v = $("#vVid"); v.muted = !v.muted; };
+$("#vVid").addEventListener("click", togglePlay);
+$("#viewer").addEventListener("mousemove", showCtl);
+(() => {
+  const sc = $("#vScrub");
+  const frac = (e) => { const r = sc.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); };
+  sc.addEventListener("pointerdown", (e) => {
+    if (!vDur()) return;
+    P.dragging = true;
+    sc.setPointerCapture(e.pointerId);
+    sc.classList.add("drag");
+    paintCtl(frac(e) * vDur());
+  });
+  sc.addEventListener("pointermove", (e) => { if (P.dragging) paintCtl(frac(e) * vDur()); });
+  const done = (e) => {
+    if (!P.dragging) return;
+    P.dragging = false;
+    sc.classList.remove("drag");
+    seekTo(frac(e) * vDur());
+  };
+  sc.addEventListener("pointerup", done);
+  sc.addEventListener("pointercancel", done);
+})();
 function closeViewer() { stopVideo(); $("#viewer").hidden = true; S.viewerIdx = -1; }
 $("#vOpen").onclick = () => api.open_file(S.items[S.viewerIdx].path);
 function step(d) {
@@ -943,7 +1101,8 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowLeft") step(-1);
     else if (e.key.toLowerCase() === "k" && S.mode !== "dupes") viewerKeep();
     else if (e.key.toLowerCase() === "d") viewerSel();
-    else if (e.key === " " && !$("#vVid").hidden) { e.preventDefault(); const v = $("#vVid"); v.paused ? v.play() : v.pause(); }
+    else if (e.key === " " && !$("#vVid").hidden) { e.preventDefault(); togglePlay(); showCtl(); }
+    else if (e.key.toLowerCase() === "m" && !$("#vVid").hidden) { const v = $("#vVid"); v.muted = !v.muted; }
     else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); setZoom(!zoomed); }
     return;
   }

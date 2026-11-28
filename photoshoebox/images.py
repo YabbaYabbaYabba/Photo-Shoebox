@@ -61,6 +61,59 @@ def _send_video(handler: BaseHTTPRequestHandler, path: str):
         pass  # the player cancels requests while seeking - that's normal
 
 
+PREVIEW_MAX = 1280  # longest side of the converted preview - enough to decide, quick to make
+
+
+def transcode_cmd(ffmpeg: str, path: str, start: float = 0.0) -> list[str]:
+    """ffmpeg command that converts any video to a streamable H.264 + AAC MP4 on the fly.
+    Fragmented MP4 starts playing at once, without waiting for the whole file."""
+    m = PREVIEW_MAX
+    scale = (f"scale='if(gte(iw,ih),min({m},iw),-2)':'if(gte(iw,ih),-2,min({m},ih))',"
+             "format=yuv420p")
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.2f}"]
+    return cmd + ["-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+                  "-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                  "-g", "60", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+                  "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                  "-f", "mp4", "pipe:1"]
+
+
+def _send_preview(handler: BaseHTTPRequestHandler, path: str, start: float):
+    """Stream a converted copy, for videos the built-in player can't show
+    (e.g. iPhone HEVC on a PC without the HEVC extension)."""
+    import subprocess
+
+    ffmpeg = engine.ffmpeg_exe()
+    if not ffmpeg or not engine.is_video(path) or not os.path.isfile(path):
+        handler.send_error(404)
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console window flashing up on Windows
+    proc = subprocess.Popen(transcode_cmd(ffmpeg, path, start), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=flags)
+    try:
+        first = proc.stdout.read(64 * 1024)
+        if not first:
+            handler.send_error(415)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "video/mp4")
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(first)
+        while True:
+            chunk = proc.stdout.read(256 * 1024)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+    except (ConnectionError, OSError):
+        pass  # the viewer moved on or seeked - stop converting
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def handle(handler: BaseHTTPRequestHandler, thumbs: engine.ThumbCache, token: str | None) -> bool:
     """Serve /thumb, /full and /video ?p=… . Returns False if the path isn't one of them."""
     u = urlparse(handler.path)
@@ -72,7 +125,14 @@ def handle(handler: BaseHTTPRequestHandler, thumbs: engine.ThumbCache, token: st
         return True
     path = q.get("p", [""])[0]
     if u.path == "/video":
-        _send_video(handler, path)
+        if q.get("tx", [""])[0] == "1":
+            try:
+                start = max(0.0, float(q.get("ss", ["0"])[0]))
+            except ValueError:
+                start = 0.0
+            _send_preview(handler, path, start)
+        else:
+            _send_video(handler, path)
         return True
     try:
         data = thumbs.get(path) if u.path == "/thumb" else engine.image_jpeg(path, 2400, 88)

@@ -437,6 +437,84 @@ def mp4_duration(path: str) -> float | None:
     return None
 
 
+def mp4_video_codec(path: str) -> str | None:
+    """Four-letter code of the first video track in an MP4 / MOV file ('avc1', 'hvc1',
+    'hev1', 'dvh1', 'mp4v', ...), from its 'stsd' box. Only reads box headers."""
+    import struct
+
+    def boxes(f, start, end):
+        pos = start
+        while pos + 8 <= end:
+            f.seek(pos)
+            hdr = f.read(16)
+            if len(hdr) < 8:
+                return
+            size, typ = struct.unpack(">I4s", hdr[:8])
+            head = 8
+            if size == 1 and len(hdr) >= 16:
+                size, head = struct.unpack(">Q", hdr[8:16])[0], 16
+            elif size == 0:
+                size = end - pos
+            if size < head:
+                return
+            yield typ, pos + head, pos + size
+            pos += size
+
+    def child(f, s, e, name):
+        for t, cs, ce in boxes(f, s, e):
+            if t == name:
+                return cs, ce
+        return None
+
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            moov = child(f, 0, f.tell(), b"moov")
+            if not moov:
+                return None
+            for t, ts, te in boxes(f, *moov):
+                if t != b"trak":
+                    continue
+                mdia = child(f, ts, te, b"mdia")
+                hdlr = mdia and child(f, *mdia, b"hdlr")
+                if not hdlr:
+                    continue
+                f.seek(hdlr[0] + 8)  # version/flags + pre_defined
+                if f.read(4) != b"vide":
+                    continue
+                minf = child(f, *mdia, b"minf")
+                stbl = minf and child(f, *minf, b"stbl")
+                stsd = stbl and child(f, *stbl, b"stsd")
+                if not stsd:
+                    return None
+                f.seek(stsd[0] + 8 + 4)  # version/flags, entry count, then the first entry's size
+                code = f.read(4)
+                return code.decode("latin-1") if len(code) == 4 else None
+    except (OSError, struct.error, TypeError):
+        return None
+    return None
+
+
+# Codecs the built-in (Edge WebView2) player usually can't show on Windows without an
+# extra codec. The sound often still plays, so the page can't tell from an error alone.
+HEVC_CODES = {"hvc1", "hev1", "dvh1", "dvhe"}
+
+
+def ffmpeg_exe() -> str | None:
+    """ffmpeg from imageio-ffmpeg (bundled in the exe), else one on PATH."""
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:  # noqa: BLE001 - not installed or no binary for this platform
+        pass
+    import shutil
+
+    return shutil.which("ffmpeg")
+
+
 def video_info(path: str) -> dict:
     """Length (s), width and height of a video from its header - no decoding.
     dur is -1 when it can't be read, so it isn't retried on every scan."""
