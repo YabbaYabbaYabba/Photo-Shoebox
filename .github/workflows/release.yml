@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, e.g. v1.3.0"
+        description: "Release tag to create from main, e.g. v1.3.0"
         required: true
 
 permissions:
@@ -21,9 +21,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/checkout@v4  # a tag push builds the tag; a manual run builds main and creates the tag
 
       - uses: actions/setup-python@v5
         with:
@@ -54,5 +52,5 @@ jobs:
           else
             notes=".github/release-notes/$TAG.md"
             if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
-            gh release create "$TAG" dist/PhotoShoebox.exe --title "Photo Shoebox ${TAG#v}" --latest "$@"
+            gh release create "$TAG" dist/PhotoShoebox.exe --title "Photo Shoebox ${TAG#v}" --target "$GITHUB_SHA" --latest "$@"
           fi
