@@ -71,6 +71,8 @@
         <div class="tabs" role="tablist">
           <button id="tabBlur" class="tab active" role="tab">Blurry</button>
           <button id="tabDupes" class="tab" role="tab">Duplicates</button>
+          <button id="tabClutter" class="tab" role="tab" title="Messenger pictures, screenshots and other clutter">Clutter</button>
+          <button id="tabVideos" class="tab" role="tab" title="Short clips, Live Photo clips and the biggest videos">Videos</button>
         </div>
         <div class="tb-actions">
           <button id="rescan" class="btn small" title="Scan for new photos">↻ Scan for new</button>
@@ -103,6 +105,35 @@
         <div>Find copies of the same photo in this folder – identical files, smaller or re-saved copies, and burst shots.</div>
         <div class="muted small">Every photo is read once, so a big NAS library takes a while – the time left is shown as it goes, and you can pause any time.</div>
         <p><button id="dupStartBtn" class="btn primary big">Find duplicates</button></p>
+      </div>
+
+      <div id="clutPanel" class="filters dup-panel" hidden>
+        <div>
+          <div class="strict-top">Clutter <span class="pill" id="clutTotal"></span></div>
+          <div class="chips" id="clutChips"></div>
+          <div class="muted small" id="clutHint"></div>
+        </div>
+        <div class="fgroup">
+          <label>Sort<select id="clutSort"><option value="name">Folder and name</option><option value="size">Largest first</option></select></label>
+        </div>
+      </div>
+      <div id="clutStart" class="empty" hidden>
+        <div class="empty-big" id="clutStartIcon">✉</div>
+        <div id="clutStartMsg">Find messenger pictures (WhatsApp, Viber, Telegram…), screenshots and pictures made automatically by apps.</div>
+        <div class="muted small">This uses the duplicate scan, which reads each file once – run it here or from the Duplicates tab.</div>
+        <p><button id="clutStartBtn" class="btn primary big">Scan this folder</button></p>
+      </div>
+
+      <div id="vidPanel" class="filters dup-panel" hidden>
+        <div>
+          <div class="strict-top">Videos <span class="pill" id="vidTotal"></span></div>
+          <div class="chips" id="vidChips"></div>
+          <div class="muted small" id="vidHint"></div>
+          <div class="small" id="vidMissing" hidden><span id="vidMissingTxt"></span> <button id="vidRead" class="btn small">Read video lengths</button></div>
+        </div>
+        <div class="fgroup">
+          <label>Sort<select id="vidSort"><option value="size">Largest first</option><option value="long">Longest first</option><option value="short">Shortest first</option><option value="name">Folder and name</option></select></label>
+        </div>
       </div>
 
       <div id="blurPanel" class="filters">
@@ -159,7 +190,9 @@
       <button id="vClose" class="btn small" title="Close (Esc)">✕</button>
     </div>
   </div>
-  <div id="vStage" class="v-stage"><img id="vImg" alt=""><div id="vLoading" class="spinner"></div></div>
+  <div id="vStage" class="v-stage"><img id="vImg" alt=""><video id="vVid" controls hidden></video>
+    <div id="vNoPlay" class="v-noplay" hidden><div>This video's format can't be played here.</div><button id="vOpen" class="btn">Open in video player</button></div>
+    <div id="vLoading" class="spinner"></div></div>
   <button class="v-nav prev" id="vPrev" title="Previous (←)">‹</button>
   <button class="v-nav next" id="vNext" title="Next (→)">›</button>
   <div class="v-bottom">

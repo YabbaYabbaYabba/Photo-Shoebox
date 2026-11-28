@@ -30,7 +30,7 @@ class H(SimpleHTTPRequestHandler):
     def do_POST(self):
         name = self.path.split("/api/", 1)[-1]
         args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "[]")
-        if name.startswith("_") or not hasattr(api, name) or name in ("pick_folder", "import_csv", "image_base", "export_dupes"):
+        if name.startswith("_") or not hasattr(api, name) or name in ("pick_folder", "import_csv", "image_base", "export_dupes", "open_file"):
             res, code = ({"base": "", "token": ""}, 200) if name == "image_base" else ({"error": "not available in dev server"}, 404)
         else:
             res, code = getattr(api, name)(*args), 200

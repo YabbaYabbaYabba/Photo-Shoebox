@@ -162,6 +162,10 @@ class Library:
             CREATE TABLE IF NOT EXISTS dupe_ok(key TEXT PRIMARY KEY, at REAL);
             """
         )
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(fingerprints)")}
+        if "dur" not in cols:  # added in 1.2: video length in seconds (-1 = could not be read)
+            with self.db:
+                self.db.execute("ALTER TABLE fingerprints ADD COLUMN dur REAL")
         self.version = 0  # bumped on every change that can alter duplicate groups
 
     def roots(self):
@@ -380,6 +384,104 @@ def image_jpeg(path: str, size: int, quality=78) -> bytes:
     return b.getvalue()
 
 
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".3gp", ".mkv", ".mts", ".wmv"}
+
+
+def is_video(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
+def mp4_duration(path: str) -> float | None:
+    """Length in seconds from the 'mvhd' box of an MP4 / MOV / 3GP file. Only reads
+    box headers (the 'moov' box may be at the end - it's found by seeking)."""
+    import struct
+
+    def boxes(f, start, end):
+        pos = start
+        while pos + 8 <= end:
+            f.seek(pos)
+            hdr = f.read(16)
+            if len(hdr) < 8:
+                return
+            size, typ = struct.unpack(">I4s", hdr[:8])
+            head = 8
+            if size == 1 and len(hdr) >= 16:
+                size, head = struct.unpack(">Q", hdr[8:16])[0], 16
+            elif size == 0:
+                size = end - pos
+            if size < head:
+                return
+            yield typ, pos + head, pos + size
+            pos += size
+
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            for typ, s, e in boxes(f, 0, end):
+                if typ != b"moov":
+                    continue
+                for t2, s2, _ in boxes(f, s, e):
+                    if t2 != b"mvhd":
+                        continue
+                    f.seek(s2)
+                    ver = f.read(1)[0]
+                    f.seek(s2 + (20 if ver == 1 else 12))
+                    if ver == 1:
+                        scale, dur = struct.unpack(">IQ", f.read(12))
+                    else:
+                        scale, dur = struct.unpack(">II", f.read(8))
+                    return round(dur / scale, 2) if scale and dur not in (0, 0xFFFFFFFF) else None
+    except (OSError, struct.error, IndexError):
+        return None
+    return None
+
+
+def video_info(path: str) -> dict:
+    """Length (s), width and height of a video from its header - no decoding.
+    dur is -1 when it can't be read, so it isn't retried on every scan."""
+    dur = mp4_duration(path) if os.path.splitext(path)[1].lower() in (".mp4", ".mov", ".m4v", ".3gp") else None
+    cap = cv2.VideoCapture(path)
+    try:
+        if not cap.isOpened():
+            return {"dur": dur or -1, "w": 0, "h": 0}
+        if dur is None:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 0
+            n = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+            # some phones store the time base (e.g. 90000) where the frame rate should be
+            dur = round(n / fps, 2) if 0 < fps <= 1000 and n > 0 else -1
+        return {"dur": dur, "w": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), "h": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}
+    finally:
+        cap.release()
+
+
+def video_jpeg(path: str, size: int, quality=78) -> bytes:
+    """A frame about a second in (or 10 % in for very short clips) as a JPEG."""
+    cap = cv2.VideoCapture(path)
+    try:
+        if not cap.isOpened():
+            raise OSError("can't open video")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        fps = fps if fps <= 1000 else 30  # see video_info
+        n = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        target = min(fps, n * 0.1) if n else 0
+        if target >= 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(target))
+        ok, frame = cap.read()
+        if not ok:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        if not ok:
+            raise OSError("no frame")
+    finally:
+        cap.release()
+    im = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    im.thumbnail((size, size))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=quality)
+    return b.getvalue()
+
+
 class ThumbCache:
     def __init__(self):
         self.dir = os.path.join(data_dir(), "thumbs")
@@ -393,7 +495,7 @@ class ThumbCache:
         if os.path.exists(f):
             with open(f, "rb") as fh:
                 return fh.read()
-        data = image_jpeg(path, 360, 72)
+        data = video_jpeg(path, 360, 72) if is_video(path) else image_jpeg(path, 360, 72)
         os.makedirs(os.path.dirname(f), exist_ok=True)
         with open(f, "wb") as fh:
             fh.write(data)

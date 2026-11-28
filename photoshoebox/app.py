@@ -8,7 +8,7 @@ import sys
 
 import webview
 
-from . import __version__, dupes, engine
+from . import __version__, clutter, dupes, engine, videos
 from .images import ImageServer
 
 
@@ -23,6 +23,8 @@ class Api:
         self._scanner = engine.Scanner(self._lib)
         self._dscanner = dupes.DupeScanner(self._lib)
         self._dupes = dupes.DupeIndex(self._lib)
+        self._clutter = clutter.ClutterIndex(self._lib)
+        self._videos = videos.VideoIndex(self._lib)
         self._thumbs = engine.ThumbCache()
         self._job = engine.FileJob()
         self._window: webview.Window | None = None
@@ -142,6 +144,30 @@ class Api:
             return {"moved": 0, "batch": None, "refused": True,
                     "failed": [{"path": p, "error": "would remove every copy, or is a case-clash file"} for p in bad]}
         return None
+
+    # -- clutter (messenger pictures, screenshots, ...) - uses the duplicate scan's data
+    def clutter_summary(self, root):
+        return self._clutter.summary(root)
+
+    def clutter_items(self, root, cat="", sort="name", offset=0, limit=120):
+        return self._clutter.page(root, cat, sort, int(offset), int(limit))
+
+    def clutter_keep(self, paths, on=True):
+        self._clutter.keep(list(paths), bool(on))
+        return len(paths)
+
+    # -- videos - also from the duplicate scan, which reads each video's length
+    def video_summary(self, root):
+        return self._videos.summary(root)
+
+    def video_items(self, root, cat="", sort="size", offset=0, limit=120):
+        return self._videos.page(root, cat, sort, int(offset), int(limit))
+
+    def open_file(self, path):
+        """Open a video in the default player when the built-in one can't play it."""
+        if os.path.isfile(path) and engine.is_video(path):
+            os.startfile(path)  # noqa: S606 - the user's own video
+        return True
 
     # -- review
     def histogram(self, root):

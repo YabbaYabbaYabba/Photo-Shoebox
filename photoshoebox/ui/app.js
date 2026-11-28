@@ -15,6 +15,22 @@ const S = {
   items: [], total: 0, bytes: 0, offset: 0, loading: false, done: false,
   sel: new Set(), lastIdx: null, hist: null, viewerIdx: -1, settings: {}, img: { base: "", token: "" },
   mode: "blur", dupKind: "", groups: [], dupSum: null, sizes: new Map(),
+  clutCat: "", clutSort: "name", clutSum: null,
+  vidCat: "", vidSort: "size", vidSum: null,
+};
+const VID_CATS = {
+  short: ["Short clips", "Videos under 3 seconds – usually recorded by accident (pocket, wrong button)."],
+  live: ["Live Photo clips", "The 2–3 second movie an iPhone saves with a Live Photo. The photo itself is next to it and stays – moving the clip only loses the motion."],
+  large: ["Large", "Videos over 300 MB. Worth a look to decide if each is worth the space."],
+};
+const fmtDurS = (s) => s == null ? "" : s < 60 ? (s < 10 ? s.toFixed(1) : Math.round(s)) + " s"
+  : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+const isFileMode = () => S.mode === "clutter" || S.mode === "videos";
+const CLUT_CATS = {
+  messenger: ["Messenger", "Pictures and videos saved from WhatsApp, Viber, Telegram, Signal or Facebook – memes, flyers and forwards, but also photos friends sent you. Nothing is pre-selected."],
+  screenshot: ["Screenshots", "Screenshots of apps, web pages and chats."],
+  auto: ["Made by Google Photos", "Animations, movies, collages and effects created automatically from your photos. The original photos are kept separately."],
+  nocamera: ["No camera info", "Pictures without a camera name or capture date: downloads, saved or edited pictures – but older exports of your own photos land here too, so look before you move."],
 };
 const PAGE = 120;
 const GROUP_PAGE = 40;
@@ -114,7 +130,7 @@ async function addFolder() {
   const root = await api.pick_folder();
   if (!root) return;
   S.root = root;
-  if (S.mode === "dupes") await startDupScan();
+  if (S.mode !== "blur") await startDupScan();
   else { await api.start_scan(root); pollScan(); }
   S.settings = await api.save_settings({ lastRoot: root });
   await openLib(root, true);
@@ -145,21 +161,27 @@ function setMode(m) {
   refresh(true);
 }
 function applyMode() {
-  const d = S.mode === "dupes";
-  $("#tabBlur").classList.toggle("active", !d);
+  const d = S.mode === "dupes", b = S.mode === "blur";
+  $("#tabBlur").classList.toggle("active", b);
   $("#tabDupes").classList.toggle("active", d);
-  $("#blurPanel").hidden = d;
-  $("#rescan").hidden = d;
+  $("#tabClutter").classList.toggle("active", S.mode === "clutter");
+  $("#tabVideos").classList.toggle("active", S.mode === "videos");
+  $("#blurPanel").hidden = !b;
+  $("#rescan").hidden = !b;
   $("#dupExport").hidden = !d;
   $("#actKeep").hidden = d;
   $("#grid").classList.toggle("groups", d);
   $("#hintLine").textContent = d
     ? "Green = suggested keeper · Click to select · Double-click to compare full size"
-    : "Click to select · Double-click to inspect · Shift-click for a range";
-  document.querySelector('#moreMenu [data-act="import"]').hidden = d;
+    : b ? "Click to select · Double-click to inspect · Shift-click for a range"
+    : S.mode === "videos" ? "Click to select · Double-click to play · Keep hides a video for good"
+    : "Click to select · Double-click to inspect · Keep hides a picture for good";
+  document.querySelector('#moreMenu [data-act="import"]').hidden = !b;
 }
 $("#tabBlur").onclick = () => setMode("blur");
 $("#tabDupes").onclick = () => setMode("dupes");
+$("#tabClutter").onclick = () => setMode("clutter");
+$("#tabVideos").onclick = () => setMode("videos");
 
 /* ---------------------------------------------------------------- filters */
 const thr = $("#thr");
@@ -214,6 +236,9 @@ async function refresh(reset) {
     S.items = []; S.groups = []; S.offset = 0; S.done = false; S.lastIdx = null;
     $("#grid").innerHTML = "";
   }
+  if (!isFileMode()) $("#clutStart").hidden = true;
+  if (S.mode !== "clutter") $("#clutPanel").hidden = true;
+  if (S.mode !== "videos") $("#vidPanel").hidden = true;
   if (S.mode === "dupes") {
     if (reset) S.dupSum = null;
     const sum = await api.dupe_summary(S.root);
@@ -225,6 +250,24 @@ async function refresh(reset) {
   }
   $("#dupPanel").hidden = true;
   $("#dupStart").hidden = true;
+  if (S.mode === "clutter") {
+    if (reset) S.clutSum = null;
+    const sum = await api.clutter_summary(S.root);
+    if (tok !== refreshToken) return;
+    S.clutSum = sum;
+    paintClutPanel();
+    await loadMore(tok);
+    return;
+  }
+  if (S.mode === "videos") {
+    if (reset) S.vidSum = null;
+    const sum = await api.video_summary(S.root);
+    if (tok !== refreshToken) return;
+    S.vidSum = sum;
+    paintVidPanel();
+    await loadMore(tok);
+    return;
+  }
   const [h] = await Promise.all([api.histogram(S.root), loadFolders()]);
   if (tok !== refreshToken) return;
   S.hist = h;
@@ -253,14 +296,18 @@ async function loadMore(tok = refreshToken) {
     return;
   }
   try {
-    const r = await api.query(S.root, S.threshold, S.folder, S.showKept, S.sort, S.offset, PAGE);
+    const c = isFileMode(), sum = S.mode === "videos" ? S.vidSum : S.clutSum;
+    if (c && !(sum && sum.scanned)) { S.total = 0; updateCount(); return; }
+    const r = S.mode === "clutter" ? await api.clutter_items(S.root, S.clutCat, S.clutSort, S.offset, PAGE)
+      : S.mode === "videos" ? await api.video_items(S.root, S.vidCat, S.vidSort, S.offset, PAGE)
+      : await api.query(S.root, S.threshold, S.folder, S.showKept, S.sort, S.offset, PAGE);
     if (tok !== refreshToken) return;
     S.total = r.total; S.bytes = r.bytes;
     const start = S.items.length;
     S.items.push(...r.items);
     S.offset += r.items.length;
     S.done = r.items.length < PAGE;
-    renderCards(r.items, start);
+    (c ? renderClutter : renderCards)(r.items, start);
     updateCount();
   } finally { if (S.loadingTok === tok) S.loading = false; }
   const rv = $("#review");
@@ -285,6 +332,97 @@ function renderCards(items, start) {
   });
   $("#grid").appendChild(frag);
 }
+
+const fmtTaken = (t) => t ? t.slice(0, 16).replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3") : "";
+const thumbHtml = (it) => `<img loading="lazy" decoding="async" alt="" src="${esc(imgUrl("thumb", it.path))}" onload="this.parentNode.classList.add('loaded')" onerror="this.parentNode.classList.add('loaded');this.outerHTML='<div class=noimg>${it.kind === "video" ? "▶ video" : "no preview"}</div>'">`;
+
+/* ---------------------------------------------------------------- clutter */
+function renderClutter(items, start) {
+  const frag = document.createDocumentFragment();
+  items.forEach((it, k) => {
+    const c = document.createElement("div");
+    c.className = "card dcard" + (S.sel.has(it.path) ? " sel" : "");
+    c.dataset.i = start + k;
+    const dims = it.w ? `${it.w}×${it.h}` : "";
+    c.innerHTML = `<div class="ph">${thumbHtml(it)}${it.dur ? `<span class="dur">▶ ${fmtDurS(it.dur)}</span>` : ""}</div><span class="tick"></span>
+      <div class="dmeta"><div class="name" title="${esc(it.rel)}">${esc(it.rel)}</div>
+      <div class="small"><b>${dims}</b>${dims ? " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + esc(fmtTaken(it.taken)) : ""}</div>
+      <div class="small why">${esc(it.why)}</div></div>`;
+    frag.appendChild(c);
+  });
+  $("#grid").appendChild(frag);
+}
+
+function paintClutPanel() {
+  const sum = S.clutSum, scanned = sum && sum.scanned;
+  const dscan = S.dupScanning && S.dupRoot === S.root;
+  $("#clutPanel").hidden = !scanned;
+  showScanFirst(scanned, dscan);
+  if (!scanned) return;
+  const c = sum.cats;
+  const all = Object.values(c).reduce((a, x) => ({ files: a.files + x.files, bytes: a.bytes + x.bytes }), { files: 0, bytes: 0 });
+  if (S.clutCat && !c[S.clutCat].files) S.clutCat = "";
+  $("#clutChips").innerHTML = [["", "All", all.files]]
+    .concat(Object.keys(CLUT_CATS).filter((k) => c[k].files).map((k) => [k, CLUT_CATS[k][0], c[k].files]))
+    .map(([k, label, n]) => `<button class="chip ${k === S.clutCat ? "on" : ""}" data-k="${k}">${esc(label)} <span>${fmtN(n)}</span></button>`).join("");
+  $("#clutTotal").textContent = all.files ? `${fmtN(all.files)} files · ${fmtBytes(all.bytes)}` : "nothing found";
+  $("#clutHint").textContent = S.clutCat ? CLUT_CATS[S.clutCat][1]
+    : dscan ? "The scan is still running – more may appear."
+    : "Nothing is pre-selected – pick a group above and choose what to move. Keep hides a picture for good.";
+  $("#clutSort").value = S.clutSort;
+}
+$("#clutChips").onclick = (e) => {
+  const b = e.target.closest(".chip");
+  if (!b) return;
+  S.clutCat = b.dataset.k;
+  S.sel.clear();
+  refresh(true);
+};
+$("#clutSort").onchange = (e) => { S.clutSort = e.target.value; refresh(true); };
+$("#clutStartBtn").onclick = startDupScan;
+
+/* ---------------------------------------------------------------- videos */
+function showScanFirst(scanned, dscan) {
+  const v = S.mode === "videos";
+  $("#clutStart").hidden = !!scanned || dscan;
+  $("#clutStartIcon").textContent = v ? "▶" : "✉";
+  $("#clutStartMsg").textContent = v
+    ? "See every video with its length – short accidental clips, iPhone Live Photo clips and the biggest files – and play them before you decide."
+    : "Find messenger pictures (WhatsApp, Viber, Telegram…), screenshots and pictures made automatically by apps.";
+}
+
+function paintVidPanel() {
+  const sum = S.vidSum, scanned = sum && sum.scanned;
+  const dscan = S.dupScanning && S.dupRoot === S.root;
+  $("#vidPanel").hidden = !scanned;
+  showScanFirst(scanned, dscan);
+  if (!scanned) return;
+  const c = sum.cats;
+  if (S.vidCat && !c[S.vidCat].files) S.vidCat = "";
+  $("#vidChips").innerHTML = [["", "All videos", c.all.files]]
+    .concat(Object.keys(VID_CATS).filter((k) => c[k].files).map((k) => [k, VID_CATS[k][0], c[k].files]))
+    .map(([k, label, n]) => `<button class="chip ${k === S.vidCat ? "on" : ""}" data-k="${k}">${esc(label)} <span>${fmtN(n)}</span></button>`).join("");
+  const hours = sum.seconds / 3600;
+  $("#vidTotal").textContent = c.all.files
+    ? `${fmtN(c.all.files)} videos · ${fmtBytes(c.all.bytes)}${sum.seconds ? " · " + (hours >= 1 ? hours.toFixed(1) + " h" : Math.round(sum.seconds / 60) + " min") : ""}`
+    : "no videos";
+  $("#vidHint").textContent = S.vidCat ? VID_CATS[S.vidCat][1]
+    : "Nothing is pre-selected. Double-click a video to play it before you decide.";
+  $("#vidMissing").hidden = !sum.no_length;
+  $("#vidMissingTxt").textContent = dscan ? `Reading video lengths… ${fmtN(sum.no_length)} to go.`
+    : `${fmtN(sum.no_length)} videos don't have a length yet, so they can't be sorted into short clips.`;
+  $("#vidRead").hidden = dscan;
+  $("#vidSort").value = S.vidSort;
+}
+$("#vidChips").onclick = (e) => {
+  const b = e.target.closest(".chip");
+  if (!b) return;
+  S.vidCat = b.dataset.k;
+  S.sel.clear();
+  refresh(true);
+};
+$("#vidSort").onchange = (e) => { S.vidSort = e.target.value; refresh(true); };
+$("#vidRead").onclick = startDupScan;
 
 /* ---------------------------------------------------------------- duplicates */
 function paintDupPanel() {
@@ -316,7 +454,11 @@ $("#dupChips").onclick = (e) => {
   refresh(true);
 };
 async function startDupScan() {
-  if (await api.start_dupe_scan(S.root)) { S.dupRoot = S.root; S.dupScanning = true; paintDupPanel(); pollDupes(); }
+  if (await api.start_dupe_scan(S.root)) {
+    S.dupRoot = S.root; S.dupScanning = true;
+    S.mode === "clutter" ? paintClutPanel() : S.mode === "videos" ? paintVidPanel() : paintDupPanel();
+    pollDupes();
+  }
 }
 $("#dupScan").onclick = startDupScan;
 $("#dupStartBtn").onclick = startDupScan;
@@ -384,8 +526,14 @@ $("#grid").addEventListener("click", async (e) => {
 
 function updateCount() {
   // called right after a page arrives (S.total is fresh), so no loading check here
-  $("#empty").hidden = S.total > 0 || (S.mode === "dupes" && !(S.dupSum && S.dupSum.scanned));
-  if (S.mode === "dupes") {
+  $("#empty").hidden = S.total > 0 || (S.mode === "dupes" && !(S.dupSum && S.dupSum.scanned))
+    || (S.mode === "clutter" && !(S.clutSum && S.clutSum.scanned))
+    || (S.mode === "videos" && !(S.vidSum && S.vidSum.scanned));
+  if (isFileMode()) {
+    $("#count").textContent = S.total ? `${fmtN(S.total)} ${S.mode === "videos" ? "videos" : "files"} · ${fmtBytes(S.bytes)}` : "";
+    $("#emptyMsg").textContent = S.mode === "videos" ? "No videos here." : "No clutter found here.";
+    $("#emptyHint").textContent = S.dupScanning ? "The scan is still running – more may appear." : "";
+  } else if (S.mode === "dupes") {
     $("#count").textContent = S.total ? `${fmtN(S.total)} groups` : "";
     $("#emptyMsg").textContent = "No duplicates found here.";
     $("#emptyHint").textContent = S.dupScanning ? "The scan is still running – more may appear." : "";
@@ -449,11 +597,13 @@ function removeFromGrid(paths) {
   setTimeout(() => refresh(true), 260);
 }
 
+// blur "keep" and clutter "keep" are separate: keeping a soft photo says nothing about whether it's clutter
+const keepApi = (paths, on) => isFileMode() ? api.clutter_keep(paths, on) : on ? api.keep(paths) : api.unkeep(paths);
 async function doKeep(paths) {
   if (!paths.length) return;
-  await api.keep(paths);
+  await keepApi(paths, true);
   removeFromGrid(paths);
-  toast(`Marked ${fmtN(paths.length)} as keep`, "Undo", async () => { await api.unkeep(paths); refresh(true); });
+  toast(`Marked ${fmtN(paths.length)} as keep`, "Undo", async () => { await keepApi(paths, false); refresh(true); });
 }
 $("#actKeep").onclick = () => doKeep([...S.sel]);
 
@@ -680,7 +830,7 @@ async function pollDupes() {
   } else if (S.dWasRunning) {
     toast(s.message || "Duplicate scan finished");
     await loadLibs(s.root);
-    if (S.mode === "dupes") refresh(true);
+    if (S.mode !== "blur") refresh(true);
   }
   S.dWasRunning = s.running;
 }
@@ -695,18 +845,50 @@ async function openViewer(i) {
   $("#vName").textContent = it.rel;
   $("#vMeta").textContent = S.mode === "dupes"
     ? `${it.w ? it.w + "×" + it.h + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + it.taken : ""} · ${it.role === "best" ? "suggested keeper" : it.why}`
+    : isFileMode()
+    ? `${it.w ? it.w + "×" + it.h + " · " : ""}${it.dur ? fmtDurS(it.dur) + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + fmtTaken(it.taken) : ""}${it.why ? " · " + it.why : ""}`
     : `Sharpness ${Math.round(it.score)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.status === "keep" ? " · kept" : ""}`;
   $("#vKeep").hidden = S.mode === "dupes";
   $("#vSel").textContent = S.sel.has(it.path) ? "Selected ✓" : "Select for removal";
   setZoom(false);
-  const img = $("#vImg");
+  const img = $("#vImg"), vid = $("#vVid"), isVid = it.kind === "video";
   img.removeAttribute("src");
+  stopVideo();
+  img.hidden = isVid;
+  vid.hidden = !isVid;
+  $("#vNoPlay").hidden = true;
+  $("#vZoom").hidden = isVid;
+  $("#vStage").classList.toggle("video", isVid);
+  if (isVid) {
+    $("#vLoading").hidden = false;
+    vid.onloadeddata = () => { if (S.viewerIdx === i) $("#vLoading").hidden = true; };
+    vid.onerror = () => {
+      if (S.viewerIdx !== i) return;
+      $("#vLoading").hidden = true;
+      vid.hidden = true;
+      $("#vNoPlay").hidden = false;  // e.g. HEVC without the Windows HEVC extension
+    };
+    vid.src = imgUrl("video", it.path);
+    vid.play().catch(() => {});
+    return;
+  }
   $("#vLoading").hidden = false;
   img.onload = () => { if (S.viewerIdx === i) $("#vLoading").hidden = true; };
-  img.onerror = () => { $("#vLoading").hidden = true; toast("Could not open this photo"); };
+  img.onerror = () => {
+    $("#vLoading").hidden = true;
+    toast(it.kind === "video" ? "Videos can't be played here – use Show in folder" : "Could not open this photo");
+  };
   img.src = imgUrl("full", it.path);
 }
-function closeViewer() { $("#viewer").hidden = true; S.viewerIdx = -1; }
+function stopVideo() {
+  const v = $("#vVid");
+  v.onerror = v.onloadeddata = null;
+  v.pause();
+  v.removeAttribute("src");
+  v.load();  // releases the stream from the NAS
+}
+function closeViewer() { stopVideo(); $("#viewer").hidden = true; S.viewerIdx = -1; }
+$("#vOpen").onclick = () => api.open_file(S.items[S.viewerIdx].path);
 function step(d) {
   const n = S.viewerIdx + d;
   if (n >= 0 && n < S.items.length) openViewer(n);
@@ -720,6 +902,7 @@ function setZoom(z) {
 $("#vZoom").onclick = () => setZoom(!zoomed);
 $("#vStage").addEventListener("click", (e) => {
   const st = $("#vStage"), img = $("#vImg");
+  if (st.classList.contains("video")) return;  // clicks belong to the video controls
   if (!zoomed) {
     const r = img.getBoundingClientRect();
     const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
@@ -736,7 +919,7 @@ $("#vKeep").onclick = () => viewerKeep();
 $("#vSel").onclick = () => viewerSel();
 async function viewerKeep() {
   const it = S.items[S.viewerIdx];
-  await api.keep([it.path]);
+  await keepApi([it.path], true);
   S.sel.delete(it.path);
   it.status = "keep";
   const c = cardEl(S.viewerIdx);
@@ -760,6 +943,7 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowLeft") step(-1);
     else if (e.key.toLowerCase() === "k" && S.mode !== "dupes") viewerKeep();
     else if (e.key.toLowerCase() === "d") viewerSel();
+    else if (e.key === " " && !$("#vVid").hidden) { e.preventDefault(); const v = $("#vVid"); v.paused ? v.play() : v.pause(); }
     else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); setZoom(!zoomed); }
     return;
   }
@@ -779,7 +963,8 @@ async function boot() {
   showThr();
   $("#ver").textContent = "v" + S.settings.version;
   const shot = new URLSearchParams(location.search).get("shot");
-  S.mode = shot === "dupes" ? "dupes" : shot ? "blur" : S.settings.mode === "dupes" ? "dupes" : "blur";
+  const MODES = ["dupes", "clutter", "videos"];
+  S.mode = MODES.includes(shot) ? shot : shot ? "blur" : MODES.includes(S.settings.mode) ? S.settings.mode : "blur";
   if (shot === "dupes") S.dupKind = "same";
   applyMode();
   await pollScan();

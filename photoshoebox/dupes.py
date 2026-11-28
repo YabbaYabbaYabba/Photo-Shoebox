@@ -1,8 +1,9 @@
 """Duplicate finder for Photo Shoebox.
 
 Every photo gets a fingerprint: SHA-1 of its bytes, real size in pixels, a 64-bit
-difference hash (dHash, after EXIF rotation), capture time and camera. Videos are
-only hashed when another video has exactly the same size.
+difference hash (dHash, after EXIF rotation), capture time and camera. Videos get
+their length and size from the header, and are only hashed when another video has
+exactly the same size.
 
 Groups
   exact    byte-identical copies
@@ -31,7 +32,8 @@ from PIL import Image, ImageOps
 from . import engine
 
 Image.MAX_IMAGE_PIXELS = None
-VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".3gp", ".mkv", ".mts", ".wmv"}
+VIDEO_EXTS = engine.VIDEO_EXTS
+VIDEO_PROBE_WEIGHT = 2_000_000  # reading a video's length costs about as much as reading 2 MB
 IMAGE_EXTS = engine.PHOTO_EXTS | {".gif"}
 NEAR = 4          # max differing bits (of 64) for "the same picture"
 BANDS = 5         # pigeonhole bands for the candidate search; must be > NEAR
@@ -191,14 +193,19 @@ class DupeScanner:
                 lib.db.executemany("DELETE FROM fingerprints WHERE path=?", [(p,) for p in gone])
             lib.version += 1
 
-            # videos: hash only the ones that share a size with another video
+            # videos: read the length of any we don't know yet (cheap, header only), and
+            # hash only the ones that share a size with another video
             with lib.lock:
                 vids = lib.db.execute(
-                    "SELECT path, size FROM fingerprints WHERE root=? AND kind='video' AND sha1 IS NULL"
-                    " AND err IS NULL AND status='' AND size IN (SELECT size FROM fingerprints WHERE root=?"
-                    " AND kind='video' AND status='' GROUP BY size HAVING COUNT(*)>1)", (root, root)).fetchall()
-            jobs = [(p, s, "image") for p, s in todo] + [(p, s, "video") for p, s in vids]
-            self.state.update(phase="scanning", total=len(jobs), bytes_total=sum(s for _, s, _ in jobs),
+                    "SELECT path, size, sha1 IS NULL AND size IN (SELECT size FROM fingerprints WHERE root=?"
+                    " AND kind='video' AND status='' GROUP BY size HAVING COUNT(*)>1), dur IS NULL"
+                    " FROM fingerprints WHERE root=? AND kind='video' AND err IS NULL AND status=''",
+                    (root, root)).fetchall()
+            # job: (path, size, kind, hash it, read its length, weight for the time estimate)
+            jobs = [(p, s, "image", True, False, s) for p, s in todo] + [
+                (p, s, "video", bool(h), bool(d), s if h else min(s, VIDEO_PROBE_WEIGHT))
+                for p, s, h, d in vids if h or d]
+            self.state.update(phase="scanning", total=len(jobs), bytes_total=sum(j[5] for j in jobs),
                               message=f"{len(seen) - len(jobs):,} unchanged since last scan" if known else "")
             self._eta = Eta()
             self._eta.update(0)
@@ -215,16 +222,21 @@ class DupeScanner:
     def _process(self, jobs):
         lib, pending = self.lib, []
 
+        vpending = []
+
         def work(job):
-            p, size, kind = job
+            p, size, kind, want_hash, want_info, _ = job
             if kind == "video":
-                h = hashlib.sha1()
-                with open(p, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(4 << 20), b""):
-                        h.update(chunk)
-                        if self._stop.is_set():
-                            raise InterruptedError
-                return {"sha1": h.hexdigest()}
+                r = engine.video_info(p) if want_info else {}
+                if want_hash:
+                    h = hashlib.sha1()
+                    with open(p, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(4 << 20), b""):
+                            h.update(chunk)
+                            if self._stop.is_set():
+                                raise InterruptedError
+                    r["sha1"] = h.hexdigest()
+                return r
             return fingerprint(p)
 
         def flush():
@@ -232,7 +244,12 @@ class DupeScanner:
                 lib.db.executemany(
                     "UPDATE fingerprints SET sha1=?, w=?, h=?, dhash=?, taken=?, camera=?, err=? WHERE path=?",
                     pending)
+                # videos: keep what we already knew (an earlier hash, or the length)
+                lib.db.executemany(
+                    "UPDATE fingerprints SET sha1=COALESCE(?, sha1), dur=COALESCE(?, dur), w=COALESCE(?, w),"
+                    " h=COALESCE(?, h), err=? WHERE path=?", vpending)
             pending.clear()
+            vpending.clear()
 
         with ThreadPoolExecutor(self.workers) as ex:
             it = iter(jobs)
@@ -244,7 +261,7 @@ class DupeScanner:
             while futs:
                 done, _ = wait(futs, return_when=FIRST_COMPLETED)
                 for f in done:
-                    p, size, kind = futs.pop(f)
+                    p, size, kind, _, _, weight = futs.pop(f)
                     try:
                         r = f.result()
                     except InterruptedError:
@@ -253,18 +270,22 @@ class DupeScanner:
                         r = {"err": f"could not read: {e}"[:200]}
                     if r.get("err"):
                         self.state["errors"] += 1
-                    pending.append((r.get("sha1"), r.get("w") or 0, r.get("h") or 0, _signed(r.get("dhash")),
-                                    r.get("taken"), r.get("camera"), r.get("err"), p))
+                    if kind == "video":
+                        vpending.append((r.get("sha1"), r.get("dur"), r.get("w") or None, r.get("h") or None,
+                                         r.get("err"), p))
+                    else:
+                        pending.append((r.get("sha1"), r.get("w") or 0, r.get("h") or 0, _signed(r.get("dhash")),
+                                        r.get("taken"), r.get("camera"), r.get("err"), p))
                     self.state["done"] += 1
-                    self.state["bytes_done"] += size
+                    self.state["bytes_done"] += weight
                     self._eta.update(self.state["bytes_done"])
-                    if len(pending) >= 64:
+                    if len(pending) + len(vpending) >= 64:
                         flush()
                     if not self._stop.is_set():
                         nxt = next(it, None)
                         if nxt:
                             futs[ex.submit(work, nxt)] = nxt
-            if pending:
+            if pending or vpending:
                 flush()
 
 

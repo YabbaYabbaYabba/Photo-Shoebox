@@ -1,6 +1,6 @@
 # Photo Shoebox
 
-*Formerly Blur Finder.* A small Windows app that finds the **blurry** and **duplicate** photos in a big photo library (on your PC or a NAS), lets you review them side by side, and moves the ones you pick out of the way — safely and reversibly.
+*Formerly Blur Finder.* A small Windows app that finds the **blurry** and **duplicate** photos – plus messenger pictures, screenshots, accidental video clips and other clutter – in a big photo library (on your PC or a NAS), lets you review them side by side, and moves the ones you pick out of the way — safely and reversibly.
 
 ![Reviewing blurry photos](docs/review.jpg)
 
@@ -36,6 +36,31 @@ The **Duplicates** tab finds copies of the same photo and suggests which one to 
 - **Select suggested**, review, then **Move to _ToDelete** – the same safe, undoable move as for blurry photos. The app refuses to move every copy of a photo.
 - **Not duplicates** hides a group for good. **Export list…** saves everything as a CSV.
 - Matching uses a perceptual hash (dHash) of each photo after EXIF rotation, plus the capture time to tell edited copies from burst shots. Each photo is read once; re-scans only read new or changed files.
+
+## Clutter
+
+The **Clutter** tab lists pictures that tend to pile up in a phone backup, using the data from the duplicate scan (nothing is read twice):
+
+| Group | What it finds |
+| --- | --- |
+| Messenger | pictures and videos saved from WhatsApp (`IMG-20180115-WA0011.jpg`, WhatsApp folders), Viber, Telegram, Signal and Facebook / Messenger |
+| Screenshots | `Screenshot_…`, `Screen Shot …` and anything in a *Screenshots* folder |
+| Made by Google Photos | automatic animations, movies, collages and effects (`…-ANIMATION.gif`, `MOVIE(3).mp4`, `…-EFFECTS.jpg`) |
+| No camera info | pictures with no camera name and no capture date – downloads, saved or edited pictures, but also some old exports of your own photos |
+
+Nothing is pre-selected: a forwarded photo can be one you want to keep. Pick a group, sort by name or size, select what should go and **Move to _ToDelete**. **Keep** hides a picture from this tab for good.
+
+## Videos
+
+Videos usually take most of the space in a phone backup. The **Videos** tab lists every video with a thumbnail and its length, sorted largest first (or longest, shortest, by name):
+
+| Group | What it finds |
+| --- | --- |
+| Short clips | under 3 seconds – usually recorded by accident |
+| Live Photo clips | the 2–3 second movie an iPhone saves next to a Live Photo (`IMG_1234.MOV` beside `IMG_1234.HEIC`); the photo itself stays |
+| Large | over 300 MB |
+
+Double-click to **play** a video before deciding (`Space` pauses). Formats the built-in player can't handle – e.g. iPhone HEVC on a PC without the HEVC extension – get an **Open in video player** button. Lengths are read from each video's header during the duplicate scan, so it's quick even on a NAS; libraries scanned with an older version show a **Read video lengths** button.
 
 ## Download
 
