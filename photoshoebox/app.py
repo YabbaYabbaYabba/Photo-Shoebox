@@ -24,6 +24,7 @@ class Api:
         self._dscanner = dupes.DupeScanner(self._lib)
         self._dupes = dupes.DupeIndex(self._lib)
         self._thumbs = engine.ThumbCache()
+        self._job = engine.FileJob()
         self._window: webview.Window | None = None
         self._images: ImageServer | None = None
         self._settings_path = os.path.join(engine.data_dir(), "settings.json")
@@ -122,6 +123,10 @@ class Api:
     def move_dupes(self, root, paths):
         """Like move, but refuses anything that would remove every copy of a picture
         or touch a case-clash file."""
+        refused = self._refuse_dupes(root, paths)
+        return refused or engine.move_to_todelete(self._lib, root, paths)
+
+    def _refuse_dupes(self, root, paths):
         want = set(paths)
         bad = []
         for g in self._dupes.groups(root):
@@ -136,7 +141,7 @@ class Api:
         if bad:
             return {"moved": 0, "batch": None, "refused": True,
                     "failed": [{"path": p, "error": "would remove every copy, or is a case-clash file"} for p in bad]}
-        return engine.move_to_todelete(self._lib, root, paths)
+        return None
 
     # -- review
     def histogram(self, root):
@@ -174,6 +179,36 @@ class Api:
 
     def undo(self, batch):
         return engine.undo(self._lib, int(batch))
+
+    # -- the same actions in the background, with progress (job_status)
+    def start_move(self, root, paths, dupes_only=False):
+        paths = list(paths)
+        if dupes_only:
+            refused = self._refuse_dupes(root, paths)
+            if refused:
+                return refused
+        ok = self._job.start("move", len(paths),
+                             lambda prog, cancel: engine.move_to_todelete(self._lib, root, paths, prog, cancel))
+        return {"started": ok}
+
+    def start_recycle(self, paths):
+        paths = list(paths)
+        ok = self._job.start("recycle", len(paths),
+                             lambda prog, cancel: engine.recycle(self._lib, paths, prog, cancel))
+        return {"started": ok}
+
+    def start_undo(self, batch):
+        batch = int(batch)
+        ok = self._job.start("undo", engine.undo_count(self._lib, batch),
+                             lambda prog, cancel: engine.undo(self._lib, batch, prog, cancel))
+        return {"started": ok}
+
+    def job_status(self):
+        return self._job.status()
+
+    def stop_job(self):
+        self._job.stop()
+        return True
 
     def reveal(self, path):
         subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])

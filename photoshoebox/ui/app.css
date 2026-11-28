@@ -147,6 +147,10 @@ select{background:var(--bg);border:1px solid var(--line);border-radius:8px;paddi
 .dlg{background:var(--panel);border-radius:14px;padding:22px;width:min(460px,92vw);box-shadow:0 20px 60px #0005}
 .dlg h3{margin:0 0 8px}
 .dlg p{color:var(--muted);margin:0 0 18px;overflow-wrap:anywhere}
+.dlg.job{display:flex;flex-direction:column;gap:10px}
+.dlg.job h3{margin:0}
+.dlg.job .bar{height:8px}
+.dlg.job .row{margin-top:6px}
 
 .toasts{position:fixed;right:18px;bottom:86px;display:flex;flex-direction:column;gap:8px;z-index:70}
 .toast{background:var(--fg);color:var(--bg);border-radius:10px;padding:10px 14px;box-shadow:var(--shadow);display:flex;gap:12px;align-items:center;animation:rise2 .2s;max-width:420px}

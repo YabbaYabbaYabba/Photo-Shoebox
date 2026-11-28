@@ -402,11 +402,52 @@ class ThumbCache:
 
 # ---------------------------------------------------------------- file actions
 
-def move_to_todelete(lib: Library, root: str, paths: list[str]):
-    """Move files into <root>/_ToDelete keeping their sub-folders. Never deletes."""
-    batch = int(time.time() * 1000)
-    moved, failed = [], []
-    for p in paths:
+class _Batch:
+    """Records finished moves every few files, so History is right even if the app
+    is closed or the job is stopped half way."""
+
+    def __init__(self, lib, kind, status, progress=None, cancel=None):
+        self.lib, self.kind, self.status = lib, kind, status
+        self.batch = int(time.time() * 1000)
+        self.progress, self.cancel = progress, cancel
+        self.pending, self.count, self.failed = [], 0, []
+        self.flushed = time.time()
+
+    def stopped(self) -> bool:
+        return bool(self.cancel and self.cancel.is_set())
+
+    def ok(self, orig, dest):
+        self.pending.append((orig, dest))
+        self.count += 1
+        if len(self.pending) >= 200 or time.time() - self.flushed > 2:
+            self.flush()
+
+    def fail(self, path, err):
+        self.failed.append({"path": path, "error": str(err)})
+
+    def step(self, i, total):
+        if self.progress:
+            self.progress(i, total)
+
+    def flush(self):
+        if self.pending:
+            _log_moves(self.lib, self.batch, self.pending, self.kind)
+            self.lib.set_status([o for o, _ in self.pending], self.status)
+            self.pending = []
+        self.flushed = time.time()
+
+    def result(self):
+        self.flush()
+        return {"moved": self.count, "failed": self.failed, "batch": self.batch, "stopped": self.stopped()}
+
+
+def move_to_todelete(lib: Library, root: str, paths: list[str], progress=None, cancel=None):
+    """Move files into <root>/_ToDelete keeping their sub-folders. Never deletes.
+    progress(done, total) is called after each file; setting `cancel` stops after the current one."""
+    b = _Batch(lib, "move", "moved", progress, cancel)
+    for i, p in enumerate(paths):
+        if b.stopped():
+            break
         try:
             rel = os.path.relpath(p, root)
             if rel.startswith(".."):
@@ -416,28 +457,72 @@ def move_to_todelete(lib: Library, root: str, paths: list[str]):
                 raise FileExistsError("already in _ToDelete")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             os.replace(p, dest)  # same folder tree, so a fast rename (server-side on a NAS)
-            moved.append((p, dest))
+            b.ok(p, dest)
         except Exception as e:  # noqa: BLE001
-            failed.append({"path": p, "error": str(e)})
-    _log_moves(lib, batch, moved, "move")
-    lib.set_status([m[0] for m in moved], "moved")
-    return {"moved": len(moved), "failed": failed, "batch": batch}
+            b.fail(p, e)
+        b.step(i + 1, len(paths))
+    return b.result()
 
 
-def recycle(lib: Library, paths: list[str]):
+def recycle(lib: Library, paths: list[str], progress=None, cancel=None):
     from send2trash import send2trash
 
-    batch = int(time.time() * 1000)
-    done, failed = [], []
-    for p in paths:
+    b = _Batch(lib, "recycle", "recycled", progress, cancel)
+    for i, p in enumerate(paths):
+        if b.stopped():
+            break
         try:
             send2trash(p)
-            done.append((p, ""))
+            b.ok(p, "")
         except Exception as e:  # noqa: BLE001
-            failed.append({"path": p, "error": str(e)})
-    _log_moves(lib, batch, done, "recycle")
-    lib.set_status([d[0] for d in done], "recycled")
-    return {"moved": len(done), "failed": failed, "batch": batch}
+            b.fail(p, e)
+        b.step(i + 1, len(paths))
+    return b.result()
+
+
+class FileJob:
+    """Runs one move / recycle / undo at a time in the background and reports progress."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._st = {"running": False, "kind": "", "done": 0, "total": 0, "result": None}
+        self._eta = Eta(30)
+
+    def start(self, kind: str, total: int, fn) -> bool:
+        """fn(progress, cancel) -> result dict. Returns False if a job is already running."""
+        with self._lock:
+            if self._st["running"]:
+                return False
+            self._cancel.clear()
+            self._eta = Eta(30)
+            self._st = {"running": True, "kind": kind, "done": 0, "total": total, "result": None}
+
+        def progress(done, tot):
+            self._st["done"], self._st["total"] = done, tot
+            self._eta.update(done)
+
+        def run():
+            try:
+                res = fn(progress, self._cancel)
+            except Exception as e:  # noqa: BLE001
+                res = {"moved": 0, "restored": 0, "failed": [{"path": "", "error": str(e)}], "batch": None}
+            self._st.update(running=False, result=res)
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def stop(self):
+        self._cancel.set()
+
+    def status(self):
+        s = dict(self._st)
+        if s["running"]:
+            s["eta"] = self._eta.left(s["done"], s["total"])
+            s["elapsed"] = self._eta.elapsed()
+            r = self._eta.rate()
+            s["rate"] = round(r * 60) if r else None
+        return s
 
 
 def _log_moves(lib, batch, pairs, kind):
@@ -454,11 +539,20 @@ def history(lib: Library):
     return [{"batch": b, "kind": k, "count": c, "at": a} for b, k, c, a in rows]
 
 
-def undo(lib: Library, batch: int):
+def undo_count(lib: Library, batch: int) -> int:
+    with lib.lock:
+        return lib.db.execute("SELECT COUNT(*) FROM moves WHERE batch=?", (batch,)).fetchone()[0]
+
+
+def undo(lib: Library, batch: int, progress=None, cancel=None):
     with lib.lock:
         rows = lib.db.execute("SELECT id, original, dest, kind FROM moves WHERE batch=?", (batch,)).fetchall()
     restored, failed = 0, []
-    for mid, orig, dest, kind in rows:
+    for i, (mid, orig, dest, kind) in enumerate(rows):
+        if cancel and cancel.is_set():
+            break
+        if progress and i:
+            progress(i, len(rows))
         if kind != "move":
             failed.append({"path": orig, "error": "restore this one from the Recycle Bin"})
             continue
@@ -473,4 +567,6 @@ def undo(lib: Library, batch: int):
             restored += 1
         except Exception as e:  # noqa: BLE001
             failed.append({"path": orig, "error": str(e)})
-    return {"restored": restored, "failed": failed}
+    if progress and rows:
+        progress(len(rows), len(rows))
+    return {"restored": restored, "failed": failed, "stopped": bool(cancel and cancel.is_set())}

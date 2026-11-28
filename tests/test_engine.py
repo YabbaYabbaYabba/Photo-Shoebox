@@ -51,6 +51,30 @@ def run(tmp):
     assert u["restored"] == 3 and all(os.path.exists(p) for p in paths)
     assert lib.query(root, 100, limit=500)["total"] == blurry["total"]
 
+    # background move with progress; Stop after 2 files keeps History right
+    many = [i["path"] for i in blurry["items"][:6]]
+    job, seen = engine.FileJob(), []
+
+    def slow_move(prog, cancel):
+        def p(done, total):
+            seen.append((done, total))
+            prog(done, total)
+            if done == 2:
+                cancel.set()
+        return engine.move_to_todelete(lib, root, many, p, cancel)
+
+    assert job.start("move", len(many), slow_move)
+    while job.status()["running"]:
+        time.sleep(0.05)
+    jr = job.status()["result"]
+    assert jr["stopped"] and jr["moved"] == 2 and seen == [(1, 6), (2, 6)], (jr, seen)
+    assert [os.path.exists(p) for p in many] == [False, False, True, True, True, True]
+    assert engine.undo_count(lib, jr["batch"]) == 2
+    assert job.start("undo", 2, lambda prog, cancel: engine.undo(lib, jr["batch"], prog, cancel))
+    while job.status()["running"]:
+        time.sleep(0.05)
+    assert job.status()["result"]["restored"] == 2 and all(os.path.exists(p) for p in many)
+
     lib.set_status(paths[:1], "keep")
     assert lib.query(root, 100, limit=500)["total"] == blurry["total"] - 1
     assert lib.query(root, 100, show_kept=True, limit=500)["total"] == blurry["total"]

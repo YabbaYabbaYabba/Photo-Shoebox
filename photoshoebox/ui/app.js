@@ -470,10 +470,42 @@ $("#actMove").onclick = async () => {
     `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Nothing is deleted – you can undo this from History, then delete the folder yourself when you're sure.</p>`,
     "Move to _ToDelete");
   if (!ok) return;
-  const r = S.mode === "dupes" ? await api.move_dupes(S.root, paths) : await api.move(S.root, paths);
+  const r = await runJob(() => api.start_move(S.root, paths, S.mode === "dupes"), "Moving to _ToDelete", "Moved");
+  if (!r) return;
   if (r.refused) { toast(`Not moved: ${base(r.failed[0].path)} – ${r.failed[0].error}`, null, null, 8000); return; }
   afterMove(r, paths, "Moved");
 };
+
+/* Runs a background move / recycle / undo and shows its progress. Resolves with
+   the job's result, the refusal from start, or null if another job is running. */
+async function runJob(start, title, verb) {
+  const st = await start();
+  if (st.refused) return st;
+  if (!st.started) { toast("Another move is still running – wait for it to finish."); return null; }
+  const dlg = $("#jobDlg");
+  const shown = setTimeout(() => { dlg.hidden = false; }, 300); // no flash for a handful of files
+  $("#jobTitle").textContent = title;
+  $("#jobBar").style.width = "0%";
+  $("#jobPct").textContent = $("#jobMsg").textContent = $("#jobEta").innerHTML = "";
+  const stop = $("#jobStop");
+  stop.disabled = false;
+  stop.textContent = "Stop";
+  stop.onclick = async () => { stop.disabled = true; stop.textContent = "Stopping…"; await api.stop_job(); };
+  let s;
+  for (;;) {
+    s = await api.job_status();
+    if (!s.running) break;
+    const pct = s.total ? Math.floor((s.done / s.total) * 100) : 0;
+    $("#jobBar").style.width = pct + "%";
+    $("#jobPct").textContent = pct + "%";
+    $("#jobMsg").textContent = `${verb} ${fmtN(s.done)} of ${fmtN(s.total)} photos`;
+    $("#jobEta").innerHTML = etaHtml({ running: true, eta: s.eta, elapsed: s.elapsed, rate: s.rate });
+    await new Promise((res) => setTimeout(res, 250));
+  }
+  clearTimeout(shown);
+  dlg.hidden = true;
+  return s.result;
+}
 
 $("#actRecycle").onclick = async () => {
   const paths = [...S.sel];
@@ -482,21 +514,26 @@ $("#actRecycle").onclick = async () => {
     `<p>${nas ? "<b>Careful:</b> on a network share Windows may delete files permanently instead of using the Recycle Bin. Prefer “Move to _ToDelete” for NAS folders." : "You can restore them from the Windows Recycle Bin."}</p>`,
     "Recycle", true);
   if (!ok) return;
-  const r = await api.recycle(paths);
-  afterMove(r, paths, "Recycled");
+  const r = await runJob(() => api.start_recycle(paths), "Sending to the Recycle Bin", "Recycled");
+  if (r) afterMove(r, paths, "Recycled");
 };
 
 function afterMove(r, paths, verb) {
+  // files are handled in order, so after Stop only the first ones were touched; the rest stay selected
   const failed = new Set(r.failed.map((f) => f.path));
-  removeFromGrid(paths.filter((p) => !failed.has(p)));
+  const handled = r.stopped ? paths.slice(0, r.moved + r.failed.length) : paths;
+  removeFromGrid(handled.filter((p) => !failed.has(p)));
   if (r.failed.length) toast(`${r.failed.length} could not be moved: ${r.failed[0].error}`, null, null, 8000);
-  toast(`${verb} ${fmtN(r.moved)} photos`, verb === "Moved" ? "Undo" : null, () => undoBatch(r.batch), 8000);
+  const msg = r.stopped ? `Stopped – ${verb.toLowerCase()} ${fmtN(r.moved)} of ${fmtN(paths.length)} photos`
+    : `${verb} ${fmtN(r.moved)} photos`;
+  toast(msg, verb === "Moved" && r.moved ? "Undo" : null, () => undoBatch(r.batch), 8000);
   loadHistory();
 }
 
 async function undoBatch(batch) {
-  const r = await api.undo(batch);
-  toast(`Restored ${fmtN(r.restored)} photos${r.failed.length ? ` · ${r.failed.length} not restored` : ""}`);
+  const r = await runJob(() => api.start_undo(batch), "Putting photos back", "Restored");
+  if (!r) return;
+  toast(`Restored ${fmtN(r.restored)} photos${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
   loadHistory();
   refresh(true);
 }
