@@ -302,17 +302,23 @@ def _reason(f, best, kind):
     if f["sha1"] and f["sha1"] == best["sha1"]:
         return "identical copy"
     bp, fp = best["w"] * best["h"], f["w"] * f["h"]
-    if fp < bp:
-        why = f"smaller: {fp / 1e6:.1f} vs {bp / 1e6:.1f} MP"
-    elif best["taken"] and not f["taken"]:
-        why = "no capture date"
-    elif f["size"] < best["size"]:
-        why = "more compressed"
-    else:
-        why = "another copy"
     if kind == "similar":
-        why += " · taken at a different time"
-    return why
+        if f["taken"] and best["taken"] and f["taken"] != best["taken"]:
+            return "taken at a different moment"
+        return "smaller copy or another frame" if fp < bp else "likely another frame of a burst"
+    if fp < bp:
+        return f"smaller: {fp / 1e6:.1f} vs {bp / 1e6:.1f} MP"
+    if best["taken"] and not f["taken"]:
+        return "no capture date"
+    if f["size"] < best["size"]:
+        return "more compressed"
+    return "another copy"
+
+
+def _close_size(a, b) -> bool:
+    """Pixel counts within 10 % of each other (a re-saved copy is clearly smaller)."""
+    pa, pb = a[0] * a[1], b[0] * b[1]
+    return min(pa, pb) >= 0.9 * max(pa, pb)
 
 
 def group_key(paths) -> str:
@@ -336,10 +342,10 @@ def find_groups(rows: list[dict]) -> list[dict]:
         r = by_path[p]
         dh = _unsigned(r["dhash"])
         if r["kind"] == "image" and dh is not None and dh not in (0, (1 << 64) - 1) and r["h"]:
-            imgs.append((p, dh, r["w"] / r["h"], r["taken"]))
+            imgs.append((p, dh, r["w"] / r["h"], r["taken"], (r["w"], r["h"])))
     width = 64 // BANDS + 1
     buckets = defaultdict(list)
-    for i, (_, dh, _, _) in enumerate(imgs):
+    for i, (_, dh, _, _, _) in enumerate(imgs):
         for b in range(BANDS):
             buckets[(b, (dh >> (b * width)) & ((1 << width) - 1))].append(i)
     same, similar, seen_pairs = _DSU(), _DSU(), set()
@@ -347,22 +353,43 @@ def find_groups(rows: list[dict]) -> list[dict]:
         if len(idxs) < 2 or len(idxs) > 3000:
             continue
         for a in range(len(idxs)):
-            pa, da, ra, ta = imgs[idxs[a]]
+            pa, da, ra, ta, sa = imgs[idxs[a]]
             for b in range(a + 1, len(idxs)):
                 key = (idxs[a], idxs[b])
                 if key in seen_pairs:
                     continue
                 seen_pairs.add(key)
-                pb, db, rb, tb = imgs[idxs[b]]
-                if bin(da ^ db).count("1") > NEAR or abs(ra - rb) / max(ra, rb) > 0.03:
+                pb, db, rb, tb, sb = imgs[idxs[b]]
+                dist = bin(da ^ db).count("1")
+                if dist > NEAR or abs(ra - rb) / max(ra, rb) > 0.03:
                     continue
-                (similar if ta and tb and ta != tb else same).union(pa, pb)
+                # Two files of (nearly) the same pixel size whose pictures differ even
+                # slightly are usually burst frames (capture time only has 1 s resolution)
+                # or look-alike screenshots/documents - not a re-saved copy. Re-saved copies
+                # are clearly smaller (messengers, downloads), or identical in content.
+                burst = dist > 0 and _close_size(sa, sb)
+                (similar if burst or (ta and tb and ta != tb) else same).union(pa, pb)
+
+    def distinct_frames(comp):
+        """A 'same' group made of a chain (a small copy of frame A that also looks like
+        frame B) must not hide two different shots: check every pair of members."""
+        ms = [(_unsigned(by_path[p]["dhash"]), (by_path[p]["w"], by_path[p]["h"]), by_path[p]["taken"]) for p in comp]
+        for i in range(len(ms)):
+            for j in range(i + 1, len(ms)):
+                (hi, si, ti), (hj, sj, tj) = ms[i], ms[j]
+                if (hi != hj and _close_size(si, sj)) or (ti and tj and ti != tj):
+                    return True
+        return False
 
     def expand(reps_):
         return sorted({m for r in reps_ for m in (by_sha[by_path[r]["sha1"]] if by_path[r]["sha1"] else [r])})
 
     groups, used = [], set()
     for comp in same.components():
+        if distinct_frames(comp):
+            for p in comp:            # hand over to "similar": reviewed, never pre-selected
+                similar.union(comp[0], p)
+            continue
         ps = expand(comp)
         used.update(ps)
         groups.append(("same", ps))

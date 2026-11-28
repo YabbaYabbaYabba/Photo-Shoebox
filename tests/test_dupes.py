@@ -81,6 +81,26 @@ def run(tmp):
     g = dupes.find_groups(rows)
     assert len(g) == 1 and g[0]["type"] == "case" and all(m["role"] == "manual" for m in g[0]["members"])
 
+    # burst frames in the same second: same size, slightly different picture -> similar, not same
+    def fp(p, w, dh, taken, sha):
+        return {"path": p, "kind": "image", "size": 1000, "sha1": sha, "w": w, "h": w * 3 // 4,
+                "dhash": dh - (1 << 63), "taken": taken, "camera": None, "err": None}
+    t = "2018:07:04 17:23:46"
+    base = 0x9A5C3E71B2D48F06
+    burst = [fp(r"X:\b\f1.jpg", 4000, base, t, "a"), fp(r"X:\b\f2.jpg", 4000, base ^ 0b11, t, "b")]
+    g = dupes.find_groups(burst)
+    assert [x["type"] for x in g] == ["similar"], g
+    assert not any(m["role"] == "extra" for m in g[0]["members"])
+    # a smaller re-saved copy of one frame is still "same"
+    g = dupes.find_groups([burst[0], fp(r"X:\s\f1-small.jpg", 1600, base ^ 0b1, None, "c")])
+    assert [x["type"] for x in g] == ["same"], g
+    # look-alike documents/screenshots of almost the same size are not copies
+    doc = [fp(r"X:\d\week1.png", 320, base, None, "d"), fp(r"X:\d\week2.png", 316, base ^ 0b101, None, "e")]
+    assert [x["type"] for x in dupes.find_groups(doc)] == ["similar"]
+    # ...but a chain small-copy -> two different full-size frames must not be pre-selected
+    g = dupes.find_groups(burst + [fp(r"X:\s\f1-small.jpg", 1600, base ^ 0b1, None, "c")])
+    assert [x["type"] for x in g] == ["similar"], g
+
     eta = engine.Eta()
     eta.samples.extend([(0, 0), (10, 100)])
     assert eta.left(100, 1100) == 100

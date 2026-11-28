@@ -29,7 +29,7 @@ The **Duplicates** tab finds copies of the same photo and suggests which one to 
 | --- | --- | --- |
 | Identical | byte-for-byte copies (photos and videos) | yes – all but one |
 | Lower quality copies | the same picture saved smaller, more compressed or re-saved by an app (messengers, downloads, edits) | yes – all but the best |
-| Similar shots | near-identical photos taken moments apart (bursts) | no – you pick |
+| Similar shots | near-identical photos taken moments apart – bursts, including several frames in the same second – and look-alike screenshots or documents | no – you pick |
 | Name case clash | `IMG_1.JPG` and `IMG_1.jpg` in one folder on a NAS; Windows can only open one of them, so they're listed to sort out on the NAS itself | never |
 
 - The suggested keeper (green) has the most pixels, then a capture date, then the larger file. Between identical copies it keeps the one in the bigger folder – your main library rather than a stray copy in an album.
