@@ -391,6 +391,7 @@ class Scanner:
         except Exception as e:  # noqa: BLE001
             self.state["message"] = f"Scan failed: {e}"
         finally:
+            self.lib.version += 1  # new scores can change which burst frame is the sharpest
             stopped = self._stop.is_set()
             failed = self.state["message"].startswith("Scan failed")
             self.state.update(running=False, phase="failed" if failed else "stopped" if stopped else "done", eta=None)
@@ -829,11 +830,120 @@ def todelete_info(root: str):
             "exists": os.path.isdir(os.path.join(root, TODELETE))}
 
 
+class _TrashBatch(_Batch):
+    """Restores or deletes single files from _ToDelete, and takes them out of History."""
+
+    def __init__(self, lib, root, restore, progress, cancel):
+        super().__init__(lib, "", "", progress, cancel)
+        self.root, self.top, self.restore = root, os.path.join(root, TODELETE), restore
+        with lib.lock:
+            self.origs = dict(lib.db.execute("SELECT dest, original FROM moves WHERE kind='move' ORDER BY id"))
+        self.dirs = set()
+
+    def act(self, p):
+        rel = os.path.relpath(p, self.top)
+        if not under_any(os.path.normpath(p), [self.top]) or rel == ".":
+            raise ValueError("not in _ToDelete")
+        self.dirs.add(os.path.dirname(p))
+        if not self.restore:
+            _remove(p)
+            return ""
+        orig = self.origs.get(p) or os.path.join(self.root, rel)  # same sub-folders, also if put there by hand
+        if os.path.exists(orig):
+            raise FileExistsError("a file is already at the original location")
+        os.makedirs(os.path.dirname(orig), exist_ok=True)
+        os.replace(p, orig)
+        return orig
+
+    def flush(self):
+        if self.pending:
+            with self.lib.lock, self.lib.db:
+                self.lib.db.executemany("DELETE FROM moves WHERE kind='move' AND dest=?", [(p,) for p, _ in self.pending])
+            if self.restore:
+                self.lib.set_status([o for _, o in self.pending], "")
+            self.pending = []
+        self.flushed = time.time()
+
+    def result(self):
+        for d in sorted(self.dirs, key=len, reverse=True):  # tidy up folders that are empty now
+            while under_any(d, [self.top]):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+        return super().result()
+
+
+def restore_todelete(lib: Library, root: str, paths: list[str], progress=None, cancel=None):
+    """Put single files from _ToDelete back where they came from. Never overwrites."""
+    b = _TrashBatch(lib, os.path.normpath(root), True, progress, cancel)
+    return b.run(paths, b.act)
+
+
+def delete_todelete(lib: Library, root: str, paths: list[str], progress=None, cancel=None):
+    """Permanently delete single files from _ToDelete (after the user confirmed)."""
+    b = _TrashBatch(lib, os.path.normpath(root), False, progress, cancel)
+    return b.run(paths, b.act)
+
+
+class TrashIndex:
+    """The photos and videos in _ToDelete, read from disk each time summary() is called."""
+
+    def __init__(self, lib: Library):
+        self.lib = lib
+        self._cache: dict[str, list] = {}
+
+    def summary(self, root: str) -> dict:
+        root = os.path.normpath(root)
+        top = os.path.join(root, TODELETE)
+        with self.lib.lock:
+            moves = {d: (o, a) for d, o, a in self.lib.db.execute(
+                "SELECT dest, original, at FROM moves WHERE kind='move' ORDER BY id")}
+            known = {r[0]: r[1:] for r in self.lib.db.execute(
+                "SELECT path, w, h, taken, dur FROM fingerprints WHERE root=? AND status='moved'", (root,))}
+        items, other = [], 0
+        for p, size in _todelete_files(root):
+            ext = os.path.splitext(p)[1].lower()
+            kind = "video" if ext in VIDEO_EXTS else "image" if ext in PHOTO_EXTS or ext in (".gif", ".heic", ".heif") else None
+            if not kind:
+                other += 1
+                continue
+            rel = os.path.relpath(p, top)
+            orig, at = moves.get(p, (os.path.join(root, rel), None))
+            w, h, taken, dur = known.get(orig, (0, 0, None, None))
+            items.append({"path": p, "rel": rel, "kind": kind, "size": size, "w": w, "h": h, "taken": taken,
+                          "dur": dur if dur and dur > 0 else None, "at": at, "why": ""})
+        self._cache[root] = items
+        cats = {k: {"files": 0, "bytes": 0} for k in ("image", "video")}
+        for i in items:
+            cats[i["kind"]]["files"] += 1
+            cats[i["kind"]]["bytes"] += i["size"]
+        return {"cats": cats, "other": other, "scanned": 1, "reachable": os.path.isdir(root)}
+
+    def page(self, root: str, cat="", sort="new", offset=0, limit=120) -> dict:
+        root = os.path.normpath(root)
+        if root not in self._cache:
+            self.summary(root)
+        key = {"size": lambda i: (-i["size"], i["path"]), "name": lambda i: i["path"].lower()}.get(
+            sort, lambda i: (-(i["at"] or 0), i["path"].lower()))
+        its = sorted((i for i in self._cache[root] if not cat or i["kind"] == cat), key=key)
+        return {"total": len(its), "bytes": sum(i["size"] for i in its), "items": its[offset:offset + limit]}
+
+
+def _remove(p: str):
+    import stat
+
+    try:
+        os.remove(p)
+    except PermissionError:
+        os.chmod(p, stat.S_IWRITE)  # read-only file
+        os.remove(p)
+
+
 def empty_todelete(lib: Library, root: str, progress=None, cancel=None):
     """Permanently delete everything in <root>/_ToDelete (after the user confirmed).
     Deleted files leave History, since they can't be undone any more."""
-    import stat
-
     top = os.path.join(root, TODELETE)
     files = _todelete_files(root)
     total = len(files)
@@ -851,11 +961,7 @@ def empty_todelete(lib: Library, root: str, progress=None, cancel=None):
         if cancel and cancel.is_set():
             break
         try:
-            try:
-                os.remove(p)
-            except PermissionError:
-                os.chmod(p, stat.S_IWRITE)  # read-only file
-                os.remove(p)
+            _remove(p)
             deleted += 1
             freed += size
             gone.append(p)

@@ -17,6 +17,7 @@ const S = {
   mode: "blur", dupKind: "", groups: [], dupSum: null, sizes: new Map(),
   clutCat: "", clutSort: "name", clutSum: null,
   vidCat: "", vidSort: "size", vidSum: null,
+  trashCat: "", trashSort: "new", trashSum: null,
 };
 const VID_CATS = {
   short: ["Short clips", "Videos under 3 seconds – usually recorded by accident (pocket, wrong button)."],
@@ -25,7 +26,12 @@ const VID_CATS = {
 };
 const fmtDurS = (s) => s == null ? "" : s < 60 ? (s < 10 ? s.toFixed(1) : Math.round(s)) + " s"
   : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
-const isFileMode = () => S.mode === "clutter" || S.mode === "videos";
+const isFileMode = () => S.mode === "clutter" || S.mode === "videos" || S.mode === "trash";
+const isTrash = () => S.mode === "trash";
+const fileSum = () => ({ clutter: S.clutSum, videos: S.vidSum, trash: S.trashSum })[S.mode];
+const filePage = (root, offset, n) => S.mode === "clutter" ? api.clutter_items(root, S.clutCat, S.clutSort, offset, n)
+  : S.mode === "videos" ? api.video_items(root, S.vidCat, S.vidSort, offset, n)
+  : api.trash_items(root, S.trashCat, S.trashSort, offset, n);
 const CLUT_CATS = {
   messenger: ["Messenger", "Pictures and videos saved from WhatsApp, Viber, Telegram, Signal or Facebook – memes, flyers and forwards, but also photos friends sent you. Nothing is pre-selected."],
   screenshot: ["Screenshots", "Screenshots of apps, web pages and chats."],
@@ -37,13 +43,14 @@ const GROUP_PAGE = 40;
 const DUP_TYPES = {
   exact: ["Identical", "Byte-for-byte copies. The extra copies are safe to remove."],
   same: ["Lower quality copies", "The same picture saved smaller or more compressed. The biggest, sharpest one is suggested to keep."],
-  similar: ["Similar shots", "Near-identical photos taken moments apart (bursts). Nothing is pre-selected – pick yourself."],
+  similar: ["Similar shots", "Near-identical photos taken moments apart (bursts). The sharpest is suggested to keep when the photos were checked for blur. Nothing is pre-selected – “Select others” picks the rest of a group."],
   case: ["Name case clash", "Two files whose names differ only in upper/lower case. Windows shows the same file for both, so sort these out on the NAS itself."],
 };
 
 /* ---------------------------------------------------------------- helpers */
 const fmtBytes = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB";
 const fmtN = (n) => (n || 0).toLocaleString();
+const nOf = (n, word) => `${fmtN(n)} ${word}${n === 1 ? "" : "s"}`;
 const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
 const fmtDur = (s) => s == null ? "" : s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 const fmtClock = (s) => new Date(Date.now() + s * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -169,14 +176,18 @@ function applyMode() {
   $("#tabDupes").classList.toggle("active", d);
   $("#tabClutter").classList.toggle("active", S.mode === "clutter");
   $("#tabVideos").classList.toggle("active", S.mode === "videos");
+  $("#tabTrash").classList.toggle("active", isTrash());
+  $("#actMove").hidden = $("#actRecycle").hidden = isTrash();
+  $("#actRestore").hidden = $("#actDelete").hidden = !isTrash();
   $("#blurPanel").hidden = !b;
   $("#rescan").hidden = !b;
   $("#dupExport").hidden = !d;
-  $("#actKeep").hidden = d;
+  $("#actKeep").hidden = d || isTrash();
   $("#grid").classList.toggle("groups", d);
   $("#hintLine").textContent = d
     ? "Green = suggested keeper · Click to select · Double-click to compare side by side"
     : b ? "Click to select · Double-click to inspect · Shift-click for a range"
+    : isTrash() ? "Click to select · Double-click to inspect or play · Shift-click for a range"
     : S.mode === "videos" ? "Click to select · Double-click to play · Keep hides a video for good"
     : "Click to select · Double-click to inspect · Keep hides a picture for good";
   document.querySelector('#moreMenu [data-act="import"]').hidden = !b;
@@ -185,6 +196,7 @@ $("#tabBlur").onclick = () => setMode("blur");
 $("#tabDupes").onclick = () => setMode("dupes");
 $("#tabClutter").onclick = () => setMode("clutter");
 $("#tabVideos").onclick = () => setMode("videos");
+$("#tabTrash").onclick = () => setMode("trash");
 
 /* ---------------------------------------------------------------- filters */
 const thr = $("#thr");
@@ -256,10 +268,9 @@ async function reloadInPlace(tok) {
   const dup = S.mode === "dupes", c = isFileMode(), root = S.root;
   const n = Math.max(dup ? GROUP_PAGE : PAGE, dup ? S.groups.length : S.items.length);
   const get = () => dup ? api.dupe_groups(root, S.dupKind, 0, n)
-    : S.mode === "clutter" ? api.clutter_items(root, S.clutCat, S.clutSort, 0, n)
-    : S.mode === "videos" ? api.video_items(root, S.vidCat, S.vidSort, 0, n)
+    : c ? filePage(root, 0, n)
     : api.query(root, S.threshold, S.folder, S.showKept, S.sort, 0, n);
-  const sum = dup ? S.dupSum : S.mode === "videos" ? S.vidSum : S.clutSum;
+  const sum = dup ? S.dupSum : fileSum();
   const r = (dup || c) && !(sum && sum.scanned) ? { total: 0, bytes: 0, items: [], groups: [] } : await get();
   if (tok !== refreshToken) return;
   if (overlayOpen()) { S.needsRefresh = true; return; }  // opened meanwhile; it relies on the current list
@@ -291,6 +302,7 @@ async function refresh(reset) {
   if (!isFileMode()) $("#clutStart").hidden = true;
   if (S.mode !== "clutter") $("#clutPanel").hidden = true;
   if (S.mode !== "videos") $("#vidPanel").hidden = true;
+  if (!isTrash()) $("#trashPanel").hidden = true;
   if (S.mode === "dupes") {
     if (reset) S.dupSum = null;
     const sum = await api.dupe_summary(S.root);
@@ -317,6 +329,16 @@ async function refresh(reset) {
     if (tok !== refreshToken) return;
     S.vidSum = sum;
     paintVidPanel();
+    await next(tok);
+    return;
+  }
+  if (isTrash()) {
+    $("#clutStart").hidden = true;
+    if (reset) S.trashSum = null;
+    const sum = await api.trash_summary(S.root);
+    if (tok !== refreshToken) return;
+    S.trashSum = sum;
+    paintTrashPanel();
     await next(tok);
     return;
   }
@@ -348,10 +370,9 @@ async function loadMore(tok = refreshToken) {
     return;
   }
   try {
-    const c = isFileMode(), sum = S.mode === "videos" ? S.vidSum : S.clutSum;
+    const c = isFileMode(), sum = fileSum();
     if (c && !(sum && sum.scanned)) { S.total = 0; updateCount(); return; }
-    const r = S.mode === "clutter" ? await api.clutter_items(S.root, S.clutCat, S.clutSort, S.offset, PAGE)
-      : S.mode === "videos" ? await api.video_items(S.root, S.vidCat, S.vidSort, S.offset, PAGE)
+    const r = c ? await filePage(S.root, S.offset, PAGE)
       : await api.query(S.root, S.threshold, S.folder, S.showKept, S.sort, S.offset, PAGE);
     if (tok !== refreshToken) return;
     S.total = r.total; S.bytes = r.bytes;
@@ -388,6 +409,47 @@ function renderCards(items, start) {
 const fmtTaken = (t) => t ? t.slice(0, 16).replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3") : "";
 const thumbHtml = (it) => `<img loading="lazy" decoding="async" alt="" src="${esc(imgUrl("thumb", it.path))}" onload="this.parentNode.classList.add('loaded')" onerror="this.parentNode.classList.add('loaded');this.outerHTML='<div class=noimg>${it.kind === "video" ? "▶ video" : "no preview"}</div>'">`;
 
+const whyOf = (it) => !isTrash() ? it.why : it.at
+  ? "moved " + new Date(it.at * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : "not in History";
+
+/* ---------------------------------------------------------------- _ToDelete */
+function paintTrashPanel() {
+  const c = S.trashSum.cats, n = c.image.files + c.video.files;
+  $("#trashPanel").hidden = false;
+  if (S.trashCat && !c[S.trashCat].files) S.trashCat = "";
+  $("#trashChips").innerHTML = [["", "All", n], ["image", "Photos", c.image.files], ["video", "Videos", c.video.files]]
+    .filter(([k, , x]) => !k || x)
+    .map(([k, label, x]) => `<button class="chip ${k === S.trashCat ? "on" : ""}" data-k="${k}">${label} <span>${fmtN(x)}</span></button>`).join("");
+  $("#trashTotal").textContent = n ? `${fmtN(n)} files · ${fmtBytes(c.image.bytes + c.video.bytes)}` : "empty";
+  $("#trashHint").textContent = "These still take up space. Put back what you want to keep, then delete the rest."
+    + (S.trashSum.other ? ` Also holds ${fmtN(S.trashSum.other)} other files, such as sidecar files that follow their photo.` : "");
+  $("#trashEmpty").disabled = !n && !S.trashSum.other;
+  $("#trashSort").value = S.trashSort;
+}
+$("#trashChips").onclick = (e) => {
+  const b = e.target.closest(".chip");
+  if (!b) return;
+  S.trashCat = b.dataset.k;
+  S.sel.clear();
+  refresh(true);
+};
+$("#trashSort").onchange = (e) => { S.trashSort = e.target.value; refresh(true); };
+$("#trashEmpty").onclick = () => emptyToDelete();
+$("#actRestore").onclick = async () => {
+  const paths = [...S.sel];
+  const r = await runJob(() => api.start_restore(S.root, paths), "Putting photos back", "Restored");
+  if (r) afterMove(r, paths, "Restored");
+};
+$("#actDelete").onclick = async () => {
+  const paths = [...S.sel];
+  const ok = await confirmDlg(`Permanently delete ${fmtN(paths.length)} ${paths.length === 1 ? "file" : "files"}?`,
+    "<p>They are deleted for good – they do <b>not</b> go to the Recycle Bin and can't be put back. Live Photo clips and .json / .xmp / .aae files that belong to them go too.</p>",
+    "Delete permanently", true);
+  if (!ok) return;
+  const r = await runJob(() => api.start_delete(S.root, paths), "Deleting for good", "Deleted");
+  if (r) afterMove(r, paths, "Deleted");
+};
+
 /* ---------------------------------------------------------------- clutter */
 function renderClutter(items, start) {
   const frag = document.createDocumentFragment();
@@ -399,7 +461,7 @@ function renderClutter(items, start) {
     c.innerHTML = `<div class="ph">${thumbHtml(it)}${it.dur ? `<span class="dur">▶ ${fmtDurS(it.dur)}</span>` : ""}</div><span class="tick"></span>
       <div class="dmeta"><div class="name" title="${esc(it.rel)}">${esc(it.rel)}</div>
       <div class="small"><b>${dims}</b>${dims ? " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + esc(fmtTaken(it.taken)) : ""}</div>
-      <div class="small why">${esc(it.why)}</div></div>`;
+      <div class="small why">${esc(whyOf(it))}</div></div>`;
     frag.appendChild(c);
   });
   $("#grid").appendChild(frag);
@@ -494,6 +556,10 @@ function paintDupPanel() {
   $("#dupHint").textContent = S.dupKind ? DUP_TYPES[S.dupKind][1]
     : sum.pending ? `${fmtN(sum.pending)} photos not read yet – results grow as the scan runs.`
     : `${fmtN(sum.scanned)} files checked. Pick a type above, or review everything.`;
+  $("#dupSharp").hidden = !(S.dupKind === "similar" && sum.unscored);
+  $("#dupSharpTxt").textContent = S.scanning ? "Checking sharpness – suggestions appear when it's done."
+    : `${fmtN(sum.unscored)} of these photos weren't checked for blur yet, so the sharpest isn't known.`;
+  $("#dupSharpBtn").hidden = !!S.scanning;
   $("#dupSuggest").disabled = !files;
   $("#dupScan").textContent = dscan ? "Scanning…" : "↻ Scan again";
   $("#dupScan").disabled = dscan;
@@ -505,10 +571,13 @@ $("#dupChips").onclick = (e) => {
   S.sel.clear();
   refresh(true);
 };
+$("#dupSharpBtn").onclick = async () => {
+  if (await api.start_scan(S.root)) { await pollScan(); paintDupPanel(); }
+};
 async function startDupScan() {
   if (await api.start_dupe_scan(S.root)) {
     S.dupRoot = S.root; S.dupScanning = true;
-    S.mode === "clutter" ? paintClutPanel() : S.mode === "videos" ? paintVidPanel() : paintDupPanel();
+    S.mode === "clutter" ? paintClutPanel() : S.mode === "videos" ? paintVidPanel() : S.mode === "dupes" && paintDupPanel();
     pollDupes();
   }
 }
@@ -542,13 +611,13 @@ function renderGroups(groups) {
     sec.dataset.g = gi;
     const head = `<div class="dg-head"><span class="dg-type ${g.type}">${esc(DUP_TYPES[g.type][0])}</span>
       <span class="muted small">${g.members.length} files${g.saving ? " · " + fmtBytes(g.saving) + " to free" : ""}</span>
-      <span class="grow"></span>${canCompare(g) ? `<button class="btn ghost small dg-cmp">Compare</button>` : ""}${g.type === "case" ? "" : `<button class="btn ghost small dg-ok" title="Hide this group – they are different photos">Not duplicates</button>`}</div>`;
+      <span class="grow"></span>${g.sharpest ? `<button class="btn ghost small dg-rest" title="Select every photo in this group except the sharpest">Select others</button>` : ""}${canCompare(g) ? `<button class="btn ghost small dg-cmp">Compare</button>` : ""}${g.type === "case" ? "" : `<button class="btn ghost small dg-ok" title="Hide this group – they are different photos">Not duplicates</button>`}</div>`;
     const cards = g.members.map((m) => {
       const i = S.items.length;
       S.items.push(Object.assign({ group: gi }, m));
       const isVid = m.kind === "video";
       const dims = m.w ? `${m.w}×${m.h}` : "";
-      const tag = { best: `<span class="badge best">Keep · best</span>`, manual: `<span class="badge very">On NAS</span>`,
+      const tag = { best: `<span class="badge best">Keep · ${g.sharpest ? "sharpest" : "best"}</span>`, manual: `<span class="badge very">On NAS</span>`,
         extra: "", review: "" }[m.role];
       const ph = g.type === "case" ? `<div class="noimg">Aa</div>`
         : `<img loading="lazy" decoding="async" alt="" src="${esc(imgUrl("thumb", m.path))}" onload="this.parentNode.classList.add('loaded')" onerror="this.parentNode.classList.add('loaded');this.outerHTML='<div class=noimg>${isVid ? "▶ video" : "no preview"}</div>'">`;
@@ -574,19 +643,27 @@ async function hideGroup(gi) {
   toast("Hidden – these won't show as duplicates again");
 }
 $("#grid").addEventListener("click", (e) => {
-  const b = e.target.closest(".dg-ok, .dg-cmp");
+  const b = e.target.closest(".dg-ok, .dg-cmp, .dg-rest");
   if (!b) return;
   e.stopPropagation();
   const gi = +b.closest(".dgroup").dataset.g;
-  if (b.classList.contains("dg-ok")) hideGroup(gi); else openCompare(S.items.findIndex((it) => it.group === gi));
+  if (b.classList.contains("dg-rest")) {
+    cMembers(gi).forEach((i) => setSel(i, S.items[i].role !== "best"));
+    updateSel();
+  } else if (b.classList.contains("dg-ok")) hideGroup(gi); else openCompare(S.items.findIndex((it) => it.group === gi));
 }, true);
 
 function updateCount() {
   // called right after a page arrives (S.total is fresh), so no loading check here
   $("#empty").hidden = S.total > 0 || (S.mode === "dupes" && !(S.dupSum && S.dupSum.scanned))
     || (S.mode === "clutter" && !(S.clutSum && S.clutSum.scanned))
-    || (S.mode === "videos" && !(S.vidSum && S.vidSum.scanned));
-  if (isFileMode()) {
+    || (S.mode === "videos" && !(S.vidSum && S.vidSum.scanned)) || (isTrash() && !S.trashSum);
+  if (isTrash()) {
+    const off = S.trashSum && !S.trashSum.reachable;
+    $("#count").textContent = S.total ? `${fmtN(S.total)} files · ${fmtBytes(S.bytes)}` : "";
+    $("#emptyMsg").textContent = off ? "This folder can't be opened right now." : "Nothing in _ToDelete.";
+    $("#emptyHint").textContent = off ? "Is the NAS or drive on?" : "Photos you move out of the way show up here.";
+  } else if (isFileMode()) {
     $("#count").textContent = S.total ? `${fmtN(S.total)} ${S.mode === "videos" ? "videos" : "files"} · ${fmtBytes(S.bytes)}` : "";
     $("#emptyMsg").textContent = S.mode === "videos" ? "No videos here." : "No clutter found here.";
     $("#emptyHint").textContent = S.dupScanning ? "The scan is still running – more may appear." : "";
@@ -678,7 +755,7 @@ $("#actMove").onclick = async () => {
   const paths = [...S.sel];
   if (everyCopySelected()) return;
   const ok = await confirmDlg(`Move ${fmtN(paths.length)} ${S.mode === "dupes" ? "duplicates" : "photos"}?`,
-    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Live Photo clips and .json / .xmp / .aae files that belong to them go along. Nothing is deleted – you can undo this from History. When you're sure, use ⋯ → Empty _ToDelete folder.</p>`,
+    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Live Photo clips and .json / .xmp / .aae files that belong to them go along. Nothing is deleted – you can undo this from History, or review them in the _ToDelete tab.</p>`,
     "Move to _ToDelete");
   if (!ok) return;
   const r = await runJob(() => api.start_move(S.root, paths, S.mode === "dupes"), "Moving to _ToDelete", "Moved");
@@ -738,9 +815,9 @@ function afterMove(r, paths, verb) {
   const failed = new Set(r.failed.map((f) => f.path));
   const handled = r.stopped ? paths.slice(0, r.moved + r.failed.length) : paths;
   removeFromGrid(handled.filter((p) => !failed.has(p)));
-  if (r.failed.length) toast(`${r.failed.length} could not be moved: ${r.failed[0].error}`, null, null, 8000);
-  const msg = r.stopped ? `Stopped – ${verb.toLowerCase()} ${fmtN(r.moved)} of ${fmtN(paths.length)} photos`
-    : `${verb} ${fmtN(r.moved)} photos${r.along ? ` and ${fmtN(r.along)} files that belong to them` : ""}`;
+  if (r.failed.length) toast(`${r.failed.length} could not be ${verb.toLowerCase()}: ${r.failed[0].error}`, null, null, 8000);
+  const msg = r.stopped ? `Stopped – ${verb.toLowerCase()} ${fmtN(r.moved)} of ${nOf(paths.length, "photo")}`
+    : `${verb} ${nOf(r.moved, "photo")}${r.along ? ` and ${nOf(r.along, "related file")}` : ""}`;
   if (r.left && r.left.length) toast(`${r.left.length} related files stayed: ${r.left[0].error}`, null, null, 8000);
   toast(msg, verb === "Moved" && r.moved ? "Undo" : null, () => undoBatch(r.batch), 8000);
   loadHistory();
@@ -749,7 +826,7 @@ function afterMove(r, paths, verb) {
 async function undoBatch(batch) {
   const r = await runJob(() => api.start_undo(batch), "Putting photos back", "Restored");
   if (!r) return;
-  toast(`Restored ${fmtN(r.restored)} files${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
+  toast(`Restored ${nOf(r.restored, "file")}${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
   loadHistory();
   refresh();
 }
@@ -789,6 +866,7 @@ async function emptyToDelete() {
   if (r.failed.length) toast(`${r.failed.length} could not be deleted: ${r.failed[0].error}`, null, null, 8000);
   toast(`${r.stopped ? "Stopped – deleted" : "Deleted"} ${fmtN(r.deleted)} files · ${fmtBytes(r.bytes)} freed`, null, null, 8000);
   loadHistory();
+  if (isTrash()) { S.sel.clear(); refresh(true); }
 }
 
 /* ---------------------------------------------------------------- more menu */
@@ -1026,7 +1104,7 @@ function paintZoom(pct, btn, p, zoomed) {
 }
 const vStageZ = { el: $("#vStage"), img: $("#vImg"), spin: $("#vLoading") };
 const VZ = makeZoom([vStageZ], { padX: 140, padY: 90, onchange: (pct, z) => paintZoom(pct, "#vZoom", "#vPct", z) });
-const selLabel = (it, key) => `${S.sel.has(it.path) ? "Selected ✓" : "Select for removal"} <kbd>${key}</kbd>`;
+const selLabel = (it, key) => `${S.sel.has(it.path) ? "Selected ✓" : isTrash() ? "Select" : "Select for removal"} <kbd>${key}</kbd>`;
 
 async function openViewer(i) {
   const it = S.items[i];
@@ -1037,9 +1115,9 @@ async function openViewer(i) {
   $("#vMeta").textContent = S.mode === "dupes"
     ? `${it.w ? it.w + "×" + it.h + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + it.taken : ""} · ${it.role === "best" ? "suggested keeper" : it.why}`
     : isFileMode()
-    ? `${it.w ? it.w + "×" + it.h + " · " : ""}${it.dur ? fmtDurS(it.dur) + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + fmtTaken(it.taken) : ""}${it.why ? " · " + it.why : ""}`
+    ? `${it.w ? it.w + "×" + it.h + " · " : ""}${it.dur ? fmtDurS(it.dur) + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + fmtTaken(it.taken) : ""}${whyOf(it) ? " · " + whyOf(it) : ""}`
     : `Sharpness ${Math.round(it.score)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.status === "keep" ? " · kept" : ""}`;
-  $("#vKeep").hidden = S.mode === "dupes";
+  $("#vKeep").hidden = S.mode === "dupes" || isTrash();
   $("#vSel").innerHTML = selLabel(it, "D");
   $("#vCompare").hidden = !(S.mode === "dupes" && canCompare(S.groups[it.group]));
   const img = $("#vImg"), vid = $("#vVid"), isVid = it.kind === "video";
@@ -1307,6 +1385,7 @@ function paintCompare() {
   $("#cType").textContent = DUP_TYPES[g.type][0];
   $("#cPos").textContent = `${ms.length} photos · group ${fmtN(C.gi + 1)} of ${fmtN(S.total)}`;
   const most = (f) => f(pair[0]) === f(pair[1]) ? -1 : f(pair[0]) > f(pair[1]) ? 0 : 1;
+  const sh = g.sharpest && pair[0].score && pair[1].score ? most((m) => Math.round(m.score)) : -1;
   const px = most((m) => (m.w || 0) * (m.h || 0)), sz = most((m) => m.size || 0);
   const hi = (on, t) => on ? `<b>${t}</b>` : t;
   pair.forEach((m, k) => {
@@ -1316,8 +1395,9 @@ function paintCompare() {
     p.classList.toggle("sel", S.sel.has(m.path));
     p.querySelector(".c-name").textContent = p.querySelector(".c-name").title = m.rel;
     p.querySelector(".c-meta").innerHTML = [m.w ? hi(px === k, `${m.w}×${m.h}`) : "", hi(sz === k && fmtBytes(pair[0].size) !== fmtBytes(pair[1].size), fmtBytes(m.size)),
-      esc(m.taken ? m.taken.replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3") : "no date"), esc(m.camera || "")].filter(Boolean).join(" · ");
-    p.querySelector(".c-why").textContent = m.role === "best" ? "Suggested keeper" : m.why;
+      esc(m.taken ? m.taken.replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3") : "no date"), esc(m.camera || ""),
+      g.type === "similar" && m.score != null ? hi(sh === k, `sharpness ${Math.round(m.score)}`) : ""].filter(Boolean).join(" · ");
+    p.querySelector(".c-why").textContent = m.role === "best" ? `Suggested keeper${g.sharpest ? " – " + m.why : ""}` : m.why;
     p.querySelector('[data-a="sel"]').innerHTML = selLabel(m, k + 1);
   });
   $("#cStrip").innerHTML = ms.length < 3 ? "" : ms.map((i) =>
@@ -1404,14 +1484,14 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeViewer();
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "ArrowLeft") step(-1);
-    else if (e.key.toLowerCase() === "k" && S.mode !== "dupes") viewerKeep();
+    else if (e.key.toLowerCase() === "k" && S.mode !== "dupes" && !isTrash()) viewerKeep();
     else if (e.key.toLowerCase() === "d") viewerSel();
     else if (e.key === " " && !$("#vVid").hidden) { e.preventDefault(); togglePlay(); showCtl(); }
     else if (e.key.toLowerCase() === "m" && !$("#vVid").hidden) { const v = $("#vVid"); v.muted = !v.muted; }
     else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); if ($("#vVid").hidden) VZ.toggle(); }
     return;
   }
-  if (e.key.toLowerCase() === "k" && S.sel.size && S.mode !== "dupes") doKeep([...S.sel]);
+  if (e.key.toLowerCase() === "k" && S.sel.size && S.mode !== "dupes" && !isTrash()) doKeep([...S.sel]);
   if (e.key === "Escape" && S.sel.size) $("#selNone").click();
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !$("#review").hidden) { e.preventDefault(); $("#selAll").click(); }
 });

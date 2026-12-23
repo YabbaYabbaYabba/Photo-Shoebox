@@ -9,7 +9,8 @@ Groups
   exact    byte-identical copies
   same     the same picture saved differently (resized, recompressed, edited):
            near-identical dHash, same aspect ratio, capture time equal or missing
-  similar  near-identical but taken at different moments (bursts) - never pre-selected
+  similar  near-identical but taken at different moments (bursts) - never pre-selected;
+           the sharpest frame is suggested when the blur scores are known
   case     names that differ only by upper/lower case in one folder. Windows opens
            both names as the same file, so they can't be compared or moved safely
            from Windows - shown so they can be sorted out on the NAS itself.
@@ -367,6 +368,19 @@ def _close_size(a, b) -> bool:
     return min(pa, pb) >= 0.9 * max(pa, pb)
 
 
+def _sharpest(fs: list[dict]):
+    """Of burst frames in best-first order: (sharpest one, how many were compared), or None
+    when they can't be compared fairly. Only frames of about the same size and file type
+    count - a small copy scores differently - and a tiny lead doesn't beat the usual order."""
+    top = fs[0]
+    cands = [f for f in fs if f["kind"] == "image" and _close_size((f["w"], f["h"]), (top["w"], top["h"]))]
+    exts = {os.path.splitext(f["path"])[1].lower().replace("jpeg", "jpg") for f in cands}
+    if len({f["sha1"] for f in cands}) < 2 or len(exts) > 1 or any(f.get("score") is None for f in cands):
+        return None
+    best = max(cands, key=lambda f: f["score"])  # the first of equals, so identical copies keep their order
+    return (best if best["score"] > top["score"] * 1.1 else top), len({f["sha1"] for f in cands})
+
+
 def group_key(paths) -> str:
     return hashlib.sha1("\n".join(sorted(paths)).encode("utf-8")).hexdigest()[:20]
 
@@ -458,19 +472,27 @@ def find_groups(rows: list[dict]) -> list[dict]:
     out = []
     for kind, ps in groups:
         fs = sorted((by_path[p] for p in ps), key=lambda f: _rank(f, folder_size))
+        sharp = _sharpest(fs) if kind == "similar" else None
+        if sharp:
+            fs.remove(sharp[0])
+            fs.insert(0, sharp[0])
         best = fs[0]
         members = []
         for k, f in enumerate(fs):
             if kind == "case":
                 role, why = "manual", "name differs only by upper/lower case"
             elif k == 0:
-                role, why = "best", "best copy"
+                role, why = "best", f"sharpest of {sharp[1]}" if sharp else "best copy"
             else:
                 role, why = ("review" if kind == "similar" else "extra"), _reason(f, best, kind)
+                if sharp and f["sha1"] != best["sha1"] and _close_size((f["w"], f["h"]), (best["w"], best["h"])):
+                    why = "less sharp" if f["score"] * 1.1 < best["score"] else "about as sharp"
             members.append({"path": f["path"], "kind": f["kind"], "w": f["w"], "h": f["h"], "size": f["size"],
-                            "taken": f["taken"], "camera": f["camera"], "role": role, "why": why})
+                            "taken": f["taken"], "camera": f["camera"], "role": role, "why": why,
+                            "score": f.get("score")})
         extra = sum(m["size"] for m in members if m["role"] == "extra")
-        out.append({"key": group_key(ps), "type": kind, "members": members, "saving": extra})
+        out.append({"key": group_key(ps), "type": kind, "members": members, "saving": extra,
+                    "sharpest": bool(sharp)})
     order = {k: i for i, k in enumerate(KINDS)}
     out.sort(key=lambda g: (order[g["type"]], -g["saving"], g["members"][0]["path"]))
     return out
@@ -491,8 +513,10 @@ class DupeIndex:
         ver = self.lib.version
         with self.lib.lock:
             cur = self.lib.db.execute(
-                "SELECT path, kind, size, sha1, w, h, dhash, taken, camera, err FROM fingerprints"
-                " WHERE root=? AND status NOT IN ('moved','recycled')", (root,))
+                # the blur score, unless the file changed since (imported scores have size 0)
+                "SELECT f.path, f.kind, f.size, f.sha1, f.w, f.h, f.dhash, f.taken, f.camera, f.err, p.score"
+                " FROM fingerprints f LEFT JOIN photos p ON p.path=f.path AND p.size IN (0, f.size)"
+                " WHERE f.root=? AND f.status NOT IN ('moved','recycled')", (root,))
             cols = [c[0] for c in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
             ignored = {k for (k,) in self.lib.db.execute("SELECT key FROM dupe_ok")}
@@ -512,7 +536,9 @@ class DupeIndex:
             n, pending = self.lib.db.execute(
                 "SELECT COUNT(*), SUM(kind='image' AND sha1 IS NULL AND err IS NULL) FROM fingerprints"
                 " WHERE root=?", (root,)).fetchone()
-        return {"types": s, "scanned": n or 0, "pending": pending or 0}
+        unscored = sum(m["score"] is None and m["kind"] == "image" for g in gs if g["type"] == "similar"
+                       for m in g["members"])
+        return {"types": s, "scanned": n or 0, "pending": pending or 0, "unscored": unscored}
 
     def page(self, root: str, kind: str = "", offset: int = 0, limit: int = 40) -> dict:
         gs = [g for g in self.groups(root) if not kind or g["type"] == kind]

@@ -25,6 +25,7 @@ class Api:
         self._dupes = dupes.DupeIndex(self._lib)
         self._clutter = clutter.ClutterIndex(self._lib)
         self._videos = videos.VideoIndex(self._lib)
+        self._trash = engine.TrashIndex(self._lib)
         self._thumbs = engine.ThumbCache()
         self._job = engine.FileJob()
         self._window: webview.Window | None = None
@@ -279,6 +280,24 @@ class Api:
 
     def todelete_info(self, root):
         return engine.todelete_info(root)
+
+    def trash_summary(self, root):
+        return self._trash.summary(root)
+
+    def trash_items(self, root, cat="", sort="new", offset=0, limit=120):
+        return self._trash.page(root, cat, sort, int(offset), int(limit))
+
+    def start_restore(self, root, paths):
+        paths = list(paths)
+        ok = self._job.start("restore", len(paths),
+                             lambda prog, cancel: engine.restore_todelete(self._lib, root, paths, prog, cancel))
+        return {"started": ok}
+
+    def start_delete(self, root, paths):
+        paths = list(paths)
+        ok = self._job.start("delete", len(paths),
+                             lambda prog, cancel: engine.delete_todelete(self._lib, root, paths, prog, cancel))
+        return {"started": ok}
 
     def start_empty_todelete(self, root):
         ok = self._job.start("delete", 0,

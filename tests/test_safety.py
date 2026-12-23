@@ -202,6 +202,80 @@ def run(tmp):
     assert ct == "image/jpeg" and Image.open(io.BytesIO(data)).size == (3200, 2400)
     assert fetch("really a png.jpg", True)[0] == "image/png"
 
+    # --- bursts: the sharpest frame is suggested, only when the comparison is fair
+    def fr(n, score, w=4000, dh=0, sha=None, ext="jpg"):
+        return {"path": rf"X:\b\{n}.{ext}", "kind": "image", "size": 1000, "sha1": sha or n, "w": w, "h": w * 3 // 4,
+                "dhash": (0x9A5C3E71B2D48F06 ^ dh) - (1 << 63), "taken": "2024:01:01 10:00:00", "camera": None,
+                "err": None, "score": score}
+
+    def first(*rows):
+        g = dupes.find_groups(list(rows))
+        assert len(g) == 1 and g[0]["type"] == "similar", g
+        assert not any(m["role"] == "extra" for m in g[0]["members"]) and g[0]["saving"] == 0
+        return os.path.splitext(g[0]["members"][0]["path"])[0][-1], g[0]["sharpest"], [m["why"] for m in g[0]["members"]]
+    assert first(fr("a", 100), fr("b", 300, dh=1), fr("c", 280, dh=2)) == (
+        "b", True, ["sharpest of 3", "less sharp", "about as sharp"])
+    assert first(fr("a", 100), fr("b", 105, dh=1))[0] == "a"                      # a tiny lead isn't enough
+    assert first(fr("a", 100), fr("b", None, dh=1))[:2] == ("a", False)           # not checked for blur
+    assert first(fr("a", 100), fr("b", 900, dh=1, ext="heic"))[:2] == ("a", False)
+    assert first(fr("a", 100), fr("b", 200, dh=1), fr("c", 9000, w=1000, dh=3))[0] == "b"  # a small copy never wins
+    # the same through the real scans: a blurred frame loses to the sharp one
+    root = os.path.join(tmp, "burst")
+    os.makedirs(root)
+    im = cv2.resize(np.random.randint(0, 255, (12, 16, 3), np.uint8), (1600, 1200), interpolation=cv2.INTER_NEAREST)
+    cv2.imwrite(j("a.jpg"), cv2.GaussianBlur(im, (0, 0), 6))
+    cv2.imwrite(j("b.jpg"), im)
+    from PIL import Image
+    for n, s in (("a", 1), ("b", 2)):
+        ex = Image.Exif()
+        ex.get_ifd(0x8769)[36867] = f"2024:01:01 10:00:0{s}"
+        Image.open(j(n + ".jpg")).save(j(n + "2.jpg"), exif=ex, quality=95)
+        os.remove(j(n + ".jpg"))
+    scan(ds, root)
+    assert api.dupe_summary(root)["unscored"] == 2 and not api._dupes.groups(root)[0]["sharpest"]
+    scan(bs, root)
+    g = api._dupes.groups(root)[0]
+    assert g["type"] == "similar" and g["sharpest"] and g["members"][0]["path"] == j("b2.jpg"), g
+    assert api.dupe_summary(root)["unscored"] == 0 and api.dupe_suggested(root) == []
+
+    # --- _ToDelete: list, put back and delete single photos with what belongs to them
+    root = os.path.join(tmp, "bin")
+    for n in ("a/P1.JPG", "a/P2.JPG", "b/P3.JPG", "b/P4.JPG"):
+        photo(j(n))
+    make_clip(j("a/P1.MOV"), 2.5)
+    for n in ("a/P1.JPG.json", "b/P3.xmp"):
+        touch(j(n))
+    scan(ds, root)
+    norm = lambda n: os.path.normpath(j(n))  # noqa: E731
+    r = engine.move_to_todelete(lib, root, [norm("a/P1.JPG"), norm("b/P3.JPG"), norm("b/P4.JPG")])
+    assert r["moved"] == 3 and r["along"] == 3
+    photo(j("_ToDelete/c/own.jpg"))  # put there by hand
+    s = api.trash_summary(root)
+    assert s["cats"]["image"]["files"] == 4 and s["cats"]["video"]["files"] == 1 and s["other"] == 2 and s["reachable"], s
+    pg = api.trash_items(root)
+    assert pg["total"] == 5 and pg["items"][-1]["at"] is None and pg["items"][0]["w"], pg
+    assert [i["kind"] for i in api.trash_items(root, "video")["items"]] == ["video"]
+    t = lambda n: norm("_ToDelete/" + n)  # noqa: E731
+    # nothing outside _ToDelete can be deleted, whatever is asked
+    bad = [norm("a/P2.JPG"), t("../a/P2.JPG"), os.path.join(root, "_ToDelete", "..", "a", "P2.JPG")]
+    x = engine.delete_todelete(lib, root, bad)
+    assert x["moved"] == 0 and len(x["failed"]) == 3 and os.path.exists(j("a/P2.JPG")), x
+    # never overwrites
+    photo(j("b/P4.JPG"))
+    x = engine.restore_todelete(lib, root, [t("a/P1.JPG"), t("b/P4.JPG"), t("c/own.jpg")])
+    assert x["moved"] == 2 and x["along"] == 2 and "already" in x["failed"][0]["error"], x
+    assert all(os.path.exists(j(n)) for n in ("a/P1.JPG", "a/P1.MOV", "a/P1.JPG.json", "c/own.jpg", "_ToDelete/b/P4.JPG"))
+    assert not os.path.exists(j("_ToDelete/a")) and not os.path.exists(j("_ToDelete/c"))
+    assert count(root, "status='moved'") == 2 and engine.undo_count(lib, r["batch"]) == 3
+    x = engine.delete_todelete(lib, root, [t("b/P3.JPG")])
+    assert x["moved"] == 1 and x["along"] == 1 and engine.undo_count(lib, r["batch"]) == 1, x
+    assert os.listdir(j("_ToDelete/b")) == ["P4.JPG"] and not os.path.exists(j("b/P3.JPG"))
+    engine.delete_todelete(lib, root, [t("b/P4.JPG")])
+    assert not os.path.exists(j("_ToDelete")) and os.path.exists(j("b/P4.JPG"))
+    assert api.trash_items(root)["total"] == 5  # pages stay as they were at the last summary
+    assert api.trash_summary(root)["cats"]["image"]["files"] == 0 and api.trash_items(root)["total"] == 0
+    assert not api.trash_summary(root + "_gone")["reachable"]
+
     # --- network folders, also when mapped to a letter
     assert engine.is_network(r"\\NAS\Photos") and not engine.is_network(tmp)
     if os.name == "nt":

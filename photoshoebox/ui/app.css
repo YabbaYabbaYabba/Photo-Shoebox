@@ -98,7 +98,7 @@ kbd{font:600 10.5px/1 -apple-system,"Segoe UI",system-ui,sans-serif;border-radiu
 .facts li{background:var(--panel);box-shadow:var(--shadow);border-radius:980px;padding:7px 14px;font-size:12.5px;color:var(--muted)}
 .facts b{color:var(--fg);margin-right:4px}
 
-.review{flex:1;overflow:auto;overflow-anchor:none;padding:0 26px 120px}
+#review{flex:1;overflow:auto;overflow-anchor:none;padding:0 26px 120px}
 .toolbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;
   padding:16px 26px 12px;margin:0 -26px 6px;background:color-mix(in srgb,var(--bg) 78%,transparent);backdrop-filter:saturate(180%) blur(20px);
   border-bottom:.5px solid transparent}

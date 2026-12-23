@@ -74,6 +74,7 @@
           <button id="tabDupes" class="tab" role="tab">Duplicates</button>
           <button id="tabClutter" class="tab" role="tab" title="Messenger pictures, screenshots and other clutter">Clutter</button>
           <button id="tabVideos" class="tab" role="tab" title="Short clips, Live Photo clips and the biggest videos">Videos</button>
+          <button id="tabTrash" class="tab" role="tab" title="What you moved to _ToDelete: put back or delete for good">_ToDelete</button>
         </div>
         <div class="tb-actions">
           <button id="rescan" class="btn small" title="Scan for new photos"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4.5h-4.5"/></svg> Scan for new</button>
@@ -95,6 +96,7 @@
           <div class="strict-top">Duplicates <span class="pill" id="dupSaving"></span></div>
           <div class="chips" id="dupChips"></div>
           <div class="muted small" id="dupHint"></div>
+          <div class="small" id="dupSharp" hidden><span id="dupSharpTxt"></span> <button id="dupSharpBtn" class="btn small">Check sharpness</button></div>
         </div>
         <div class="fgroup">
           <button id="dupScan" class="btn">Find duplicates</button>
@@ -134,6 +136,18 @@
         </div>
         <div class="fgroup">
           <label>Sort<select id="vidSort"><option value="size">Largest first</option><option value="long">Longest first</option><option value="short">Shortest first</option><option value="name">Folder and name</option></select></label>
+        </div>
+      </div>
+
+      <div id="trashPanel" class="filters dup-panel" hidden>
+        <div>
+          <div class="strict-top">_ToDelete <span class="pill" id="trashTotal"></span></div>
+          <div class="chips" id="trashChips"></div>
+          <div class="muted small" id="trashHint"></div>
+        </div>
+        <div class="fgroup">
+          <label>Sort<select id="trashSort"><option value="new">Last moved first</option><option value="name">Folder and name</option><option value="size">Largest first</option></select></label>
+          <button id="trashEmpty" class="btn danger-outline">Empty…</button>
         </div>
       </div>
 
@@ -178,6 +192,8 @@
       <button id="actKeep" class="btn">Keep <kbd>K</kbd></button>
       <button id="actMove" class="btn primary">Move to _ToDelete</button>
       <button id="actRecycle" class="btn danger-outline">Recycle Bin</button>
+      <button id="actRestore" class="btn primary" hidden>Put back</button>
+      <button id="actDelete" class="btn danger-outline" hidden>Delete permanently…</button>
     </div>
   </main>
 </div>
