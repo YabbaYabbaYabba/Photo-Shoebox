@@ -186,12 +186,14 @@
   <div class="v-top">
     <div class="v-info"><div id="vName"></div><div class="muted small" id="vMeta"></div></div>
     <div class="v-btns">
-      <button id="vZoom" class="btn small">100%</button>
+      <span id="vPct" class="v-pct"></span>
+      <button id="vCompare" class="btn small" hidden>Compare</button>
+      <button id="vZoom" class="btn small" title="Real size: one photo pixel per screen pixel (Space). Scroll to zoom, drag to move.">100%</button>
       <button id="vReveal" class="btn small">Show in Explorer</button>
       <button id="vClose" class="btn small icon-only round" title="Close (Esc)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
   </div>
-  <div id="vStage" class="v-stage"><img id="vImg" alt=""><video id="vVid" playsinline preload="auto" hidden></video>
+  <div id="vStage" class="v-stage"><img id="vImg" class="z-img" alt="" draggable="false"><video id="vVid" playsinline preload="auto" hidden></video>
     <div id="vNoPlay" class="v-noplay" hidden>
       <div class="v-noplay-title">This video can't be played here</div>
       <div class="v-noplay-why" id="vNoPlayWhy"></div>
@@ -211,6 +213,25 @@
   <div class="v-bottom">
     <button id="vKeep" class="btn">Keep <kbd>K</kbd></button>
     <button id="vSel" class="btn primary">Select for removal <kbd>D</kbd></button>
+  </div>
+</div>
+
+<div id="cmp" class="viewer cmp" hidden>
+  <div class="c-top">
+    <div class="v-info"><span id="cType" class="dg-type"></span> <span id="cPos" class="muted small"></span></div>
+    <div class="v-btns">
+      <span id="cPct" class="v-pct"></span>
+      <button id="cZoom" class="btn small" title="Real size of the larger photo (Space). Scroll to zoom, drag to move – both photos follow.">100%</button>
+      <button id="cSwap" class="btn small" title="Swap left and right (S)">Swap</button>
+      <button id="cNot" class="btn small" title="Hide this group – they are different photos">Not duplicates</button>
+      <button id="cClose" class="btn small icon-only round" title="Close (Esc)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+  </div>
+  <div class="c-panes" id="cPanes"></div>
+  <div class="c-bottom">
+    <button id="cPrev" class="btn">‹ Previous</button>
+    <div id="cStrip" class="c-strip"></div>
+    <button id="cNext" class="btn">Next ›</button>
   </div>
 </div>
 

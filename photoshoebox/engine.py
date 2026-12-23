@@ -432,6 +432,18 @@ def image_jpeg(path: str, size: int, quality=78) -> bytes:
     return b.getvalue()
 
 
+def image_size(path: str) -> dict | None:
+    """Real width and height as shown (after EXIF rotation), from the header only."""
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+            if im.getexif().get(0x0112, 1) in (5, 6, 7, 8):
+                w, h = h, w
+        return {"w": w, "h": h}
+    except Exception:  # noqa: BLE001 - unreadable picture
+        return None
+
+
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".3gp", ".mkv", ".mts", ".wmv"}
 
 

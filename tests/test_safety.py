@@ -176,6 +176,32 @@ def run(tmp):
     r = api.move_dupes(root, [os.path.normpath(j("main/B.MOV")), os.path.normpath(j("album/A.JPG"))])
     assert r["moved"] == 2 and len(r["left"]) == 1 and os.path.exists(j("album/A.MOV")), r
 
+    # --- 100 % zoom gets the original, not the 2400 px version; sizes are after rotation
+    from PIL import Image
+    import io
+    from urllib.parse import quote
+    from urllib.request import urlopen
+    root = os.path.join(tmp, "zoom")
+    os.makedirs(root)
+    im = Image.fromarray(np.random.randint(0, 255, (300, 400, 3), np.uint8)).resize((3200, 2400))
+    ex = Image.Exif()
+    ex[0x0112] = 6  # stored lying down, shown upright
+    im.save(j("up.jpg"), exif=ex)
+    im.save(j("scan.tif"))
+    im.save(j("really a png.jpg"), "PNG")
+    b = api.image_base()
+
+    def fetch(name, orig):
+        with urlopen(f"{b['base']}/full?t={b['token']}&p={quote(j(name))}{'&orig=1' if orig else ''}") as r:
+            return r.headers["Content-Type"], r.read()
+    assert api.image_size(j("up.jpg")) == {"w": 2400, "h": 3200} and api.image_size(j("nope.jpg")) is None
+    assert Image.open(io.BytesIO(fetch("up.jpg", False)[1])).size == (1800, 2400)
+    with open(j("up.jpg"), "rb") as f:
+        assert fetch("up.jpg", True) == ("image/jpeg", f.read())
+    ct, data = fetch("scan.tif", True)
+    assert ct == "image/jpeg" and Image.open(io.BytesIO(data)).size == (3200, 2400)
+    assert fetch("really a png.jpg", True)[0] == "image/png"
+
     # --- network folders, also when mapped to a letter
     assert engine.is_network(r"\\NAS\Photos") and not engine.is_network(tmp)
     if os.name == "nt":

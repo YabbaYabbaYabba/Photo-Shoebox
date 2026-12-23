@@ -9,6 +9,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from PIL import Image
+
 from . import engine
 
 
@@ -114,6 +116,21 @@ def _send_preview(handler: BaseHTTPRequestHandler, path: str, start: float):
         proc.wait()
 
 
+RAW_TYPES = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp",
+             "BMP": "image/bmp", "GIF": "image/gif"}
+
+
+def original(path: str) -> tuple[bytes, str]:
+    """The photo in its full size, for 100 % zoom: the file itself when the page can show
+    it (going by its content, not its name), else converted without shrinking (HEIC, TIFF)."""
+    with Image.open(path) as im:
+        ctype = RAW_TYPES.get(im.format)
+    if ctype:
+        with open(path, "rb") as f:
+            return f.read(), ctype
+    return engine.image_jpeg(path, 100_000, 93), "image/jpeg"
+
+
 def handle(handler: BaseHTTPRequestHandler, thumbs: engine.ThumbCache, token: str | None) -> bool:
     """Serve /thumb, /full and /video ?p=… . Returns False if the path isn't one of them."""
     u = urlparse(handler.path)
@@ -135,16 +152,25 @@ def handle(handler: BaseHTTPRequestHandler, thumbs: engine.ThumbCache, token: st
             _send_video(handler, path)
         return True
     try:
-        data = thumbs.get(path) if u.path == "/thumb" else engine.image_jpeg(path, 2400, 88)
+        ctype = "image/jpeg"
+        if u.path == "/thumb":
+            data = thumbs.get(path)
+        elif q.get("orig", [""])[0] == "1":
+            data, ctype = original(path)
+        else:
+            data = engine.image_jpeg(path, 2400, 88)
     except Exception:  # noqa: BLE001
         handler.send_error(404)
         return True
     handler.send_response(200)
-    handler.send_header("Content-Type", "image/jpeg")
+    handler.send_header("Content-Type", ctype)
     handler.send_header("Content-Length", str(len(data)))
     handler.send_header("Cache-Control", "max-age=3600")
     handler.end_headers()
-    handler.wfile.write(data)
+    try:
+        handler.wfile.write(data)
+    except ConnectionError:
+        pass  # the viewer moved on
     return True
 
 

@@ -175,7 +175,7 @@ function applyMode() {
   $("#actKeep").hidden = d;
   $("#grid").classList.toggle("groups", d);
   $("#hintLine").textContent = d
-    ? "Green = suggested keeper · Click to select · Double-click to compare full size"
+    ? "Green = suggested keeper · Click to select · Double-click to compare side by side"
     : b ? "Click to select · Double-click to inspect · Shift-click for a range"
     : S.mode === "videos" ? "Click to select · Double-click to play · Keep hides a video for good"
     : "Click to select · Double-click to inspect · Keep hides a picture for good";
@@ -231,13 +231,62 @@ const more = new IntersectionObserver((ents) => {
 }, { root: $("#review"), rootMargin: "800px" });
 more.observe($("#sentinel"));
 
+/* Where the user is in the list: the photos on screen (and the ones after and before, in
+   case those go), with their position, so a reload can put the same photo back there. */
+function placeMark() {
+  const rv = $("#review"), top = rv.getBoundingClientRect().top + $(".toolbar").offsetHeight;
+  if (rv.scrollTop < 5) return null;
+  const cards = [...document.querySelectorAll("#grid .card:not(.gone)")].filter((c) => !c.closest(".dgroup.gone"));
+  const marks = cards.map((c) => ({ path: S.items[+c.dataset.i].path, y: c.getBoundingClientRect().top, b: c.getBoundingClientRect().bottom }));
+  let k = marks.findIndex((m) => m.b > top + 20);
+  if (k < 0) k = marks.length;
+  return { scroll: rv.scrollTop, order: marks.slice(k).concat(marks.slice(0, k).reverse()) };
+}
+function restorePlace(m) {
+  if (!m) return;
+  const rv = $("#review");
+  rv.scrollTop = m.scroll;
+  const at = new Map(S.items.map((it, i) => [it.path, i]));
+  const hit = m.order.find((x) => at.has(x.path));
+  if (hit) rv.scrollTop += cardEl(at.get(hit.path)).getBoundingClientRect().top - hit.y;
+}
+
+/* Reload what is loaded now in one go, and stay at the same photo. */
+async function reloadInPlace(tok) {
+  const dup = S.mode === "dupes", c = isFileMode(), root = S.root;
+  const n = Math.max(dup ? GROUP_PAGE : PAGE, dup ? S.groups.length : S.items.length);
+  const get = () => dup ? api.dupe_groups(root, S.dupKind, 0, n)
+    : S.mode === "clutter" ? api.clutter_items(root, S.clutCat, S.clutSort, 0, n)
+    : S.mode === "videos" ? api.video_items(root, S.vidCat, S.vidSort, 0, n)
+    : api.query(root, S.threshold, S.folder, S.showKept, S.sort, 0, n);
+  const sum = dup ? S.dupSum : S.mode === "videos" ? S.vidSum : S.clutSum;
+  const r = (dup || c) && !(sum && sum.scanned) ? { total: 0, bytes: 0, items: [], groups: [] } : await get();
+  if (tok !== refreshToken) return;
+  if (overlayOpen()) { S.needsRefresh = true; return; }  // opened meanwhile; it relies on the current list
+  const mark = placeMark(), rows = dup ? r.groups : r.items;
+  S.items = dup ? [] : rows; S.groups = []; S.lastIdx = null;  // renderGroups fills both itself
+  S.total = r.total; S.bytes = r.bytes || 0;
+  S.offset = rows.length; S.done = rows.length >= r.total;
+  $("#grid").innerHTML = "";
+  if (dup) renderGroups(rows); else (c ? renderClutter : renderCards)(rows, 0);
+  updateCount();
+  restorePlace(mark);
+  // the end of the list may have been in view all along, so the observer stays silent
+  if (!S.done && $("#sentinel").getBoundingClientRect().top < $("#review").getBoundingClientRect().bottom + 800) loadMore(tok);
+}
+
 let refreshToken = 0;
+/* refresh(true) starts the list again from the top (new tab, filter or folder);
+   refresh() updates it and keeps the user's place. */
 async function refresh(reset) {
   if (!S.root) return;
+  if (!reset && overlayOpen()) { S.needsRefresh = true; return; }  // the viewer counts on the current list
+  const next = reset ? loadMore : reloadInPlace;
   const tok = ++refreshToken;
   if (reset) {
     S.items = []; S.groups = []; S.offset = 0; S.done = false; S.lastIdx = null;
     $("#grid").innerHTML = "";
+    $("#review").scrollTop = 0;
   }
   if (!isFileMode()) $("#clutStart").hidden = true;
   if (S.mode !== "clutter") $("#clutPanel").hidden = true;
@@ -248,7 +297,7 @@ async function refresh(reset) {
     if (tok !== refreshToken) return;
     S.dupSum = sum;
     paintDupPanel();
-    await loadMore(tok);
+    await next(tok);
     return;
   }
   $("#dupPanel").hidden = true;
@@ -259,7 +308,7 @@ async function refresh(reset) {
     if (tok !== refreshToken) return;
     S.clutSum = sum;
     paintClutPanel();
-    await loadMore(tok);
+    await next(tok);
     return;
   }
   if (S.mode === "videos") {
@@ -268,14 +317,14 @@ async function refresh(reset) {
     if (tok !== refreshToken) return;
     S.vidSum = sum;
     paintVidPanel();
-    await loadMore(tok);
+    await next(tok);
     return;
   }
   const [h] = await Promise.all([api.histogram(S.root), loadFolders()]);
   if (tok !== refreshToken) return;
   S.hist = h;
   paintHist();
-  await loadMore(tok);
+  await next(tok);
 }
 
 async function loadMore(tok = refreshToken) {
@@ -493,7 +542,7 @@ function renderGroups(groups) {
     sec.dataset.g = gi;
     const head = `<div class="dg-head"><span class="dg-type ${g.type}">${esc(DUP_TYPES[g.type][0])}</span>
       <span class="muted small">${g.members.length} files${g.saving ? " · " + fmtBytes(g.saving) + " to free" : ""}</span>
-      <span class="grow"></span>${g.type === "case" ? "" : `<button class="btn ghost small dg-ok" title="Hide this group – they are different photos">Not duplicates</button>`}</div>`;
+      <span class="grow"></span>${canCompare(g) ? `<button class="btn ghost small dg-cmp">Compare</button>` : ""}${g.type === "case" ? "" : `<button class="btn ghost small dg-ok" title="Hide this group – they are different photos">Not duplicates</button>`}</div>`;
     const cards = g.members.map((m) => {
       const i = S.items.length;
       S.items.push(Object.assign({ group: gi }, m));
@@ -514,17 +563,22 @@ function renderGroups(groups) {
   }
   $("#grid").appendChild(frag);
 }
-$("#grid").addEventListener("click", async (e) => {
-  const b = e.target.closest(".dg-ok");
-  if (!b) return;
-  e.stopPropagation();
-  const sec = b.closest(".dgroup"), g = S.groups[+sec.dataset.g];
+const canCompare = (g) => g.type !== "case" && g.members.length > 1 && g.members.every((m) => m.kind !== "video");
+async function hideGroup(gi) {
+  const g = S.groups[gi], sec = $(`#grid .dgroup[data-g="${gi}"]`);
   await api.dupe_ignore([g.key]);
+  g.hidden = true;
   g.members.forEach((m) => S.sel.delete(m.path));
-  sec.classList.add("gone");
-  setTimeout(() => sec.remove(), 260);
+  if (sec) { sec.classList.add("gone"); setTimeout(() => sec.remove(), 260); }
   updateSel();
   toast("Hidden – these won't show as duplicates again");
+}
+$("#grid").addEventListener("click", (e) => {
+  const b = e.target.closest(".dg-ok, .dg-cmp");
+  if (!b) return;
+  e.stopPropagation();
+  const gi = +b.closest(".dgroup").dataset.g;
+  if (b.classList.contains("dg-ok")) hideGroup(gi); else openCompare(S.items.findIndex((it) => it.group === gi));
 }, true);
 
 function updateCount() {
@@ -567,7 +621,9 @@ $("#grid").addEventListener("click", (e) => {
 });
 $("#grid").addEventListener("dblclick", (e) => {
   const c = e.target.closest(".card");
-  if (c) openViewer(+c.dataset.i);  // the two clicks before it toggled the selection and back
+  if (!c) return;
+  const i = +c.dataset.i;
+  if (S.mode === "dupes" && canCompare(S.groups[S.items[i].group])) openCompare(i); else openViewer(i);  // the two clicks before it toggled the selection and back
 });
 
 function cardEl(i) { return $(`#grid .card[data-i="${i}"]`); }
@@ -597,7 +653,8 @@ function removeFromGrid(paths) {
     if (it && set.has(it.path)) c.classList.add("gone");
   });
   paths.forEach((p) => S.sel.delete(p));
-  setTimeout(() => refresh(true), 260);
+  updateSel();
+  setTimeout(() => refresh(), 260);
 }
 
 // blur "keep" and clutter "keep" are separate: keeping a soft photo says nothing about whether it's clutter
@@ -606,7 +663,7 @@ async function doKeep(paths) {
   if (!paths.length) return;
   await keepApi(paths, true);
   removeFromGrid(paths);
-  toast(`Marked ${fmtN(paths.length)} as keep`, "Undo", async () => { await keepApi(paths, false); refresh(true); });
+  toast(`Marked ${fmtN(paths.length)} as keep`, "Undo", async () => { await keepApi(paths, false); refresh(); });
 }
 $("#actKeep").onclick = () => doKeep([...S.sel]);
 
@@ -694,7 +751,7 @@ async function undoBatch(batch) {
   if (!r) return;
   toast(`Restored ${fmtN(r.restored)} files${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
   loadHistory();
-  refresh(true);
+  refresh();
 }
 
 async function loadHistory() {
@@ -791,13 +848,13 @@ async function pollScan() {
     if (S.mode === "blur" && s.root === S.root && s.done && s.done % 5 === 0 && Date.now() - (S.lastLive || 0) > 6000) {
       S.lastLive = Date.now();
       const atTop = $("#review").scrollTop < 200;
-      if (atTop && !S.sel.size) refresh(true);
+      if (atTop && !S.sel.size) refresh();
     }
     pollT = setTimeout(pollScan, 900);
   } else if (S.wasRunning) {
     toast(s.message || "Scan finished");
     await loadLibs(s.root);
-    if (S.mode === "blur" && s.root === S.root) refresh(true);
+    if (S.mode === "blur" && s.root === S.root) refresh();
   }
   S.wasRunning = s.running;
 }
@@ -832,19 +889,145 @@ async function pollDupes() {
     if (S.mode === "dupes" && s.root === S.root && Date.now() - (S.lastDLive || 0) > 15000
         && $("#review").scrollTop < 200 && !S.sel.size) {
       S.lastDLive = Date.now();
-      refresh(true);
+      refresh();
     }
     dpollT = setTimeout(pollDupes, 1000);
   } else if (S.dWasRunning) {
     toast(s.message || "Duplicate scan finished");
     await loadLibs(s.root);
-    if (S.mode !== "blur") refresh(true);
+    if (S.mode !== "blur") refresh();
   }
   S.dWasRunning = s.running;
 }
 
 /* ---------------------------------------------------------------- viewer */
-let zoomed = false;
+const overlayOpen = () => !$("#viewer").hidden || !$("#cmp").hidden;
+
+/* Zoom and pan for one or more photos that move together. z is relative to "fit"; fx, fy is
+   the point of the photo (0..1) in the middle, so copies of different sizes stay in step.
+   Shows the 2400 px version first and gets the original once more detail is needed. */
+function makeZoom(stages, { padX = 0, padY = 0, fill = false, onchange }) {
+  const Z = { z: 1, fx: 0.5, fy: 0.5 };
+  const dpr = () => window.devicePixelRatio || 1;
+  const live = () => stages.filter((s) => s.it && s.w);
+  const fitW = (s) => {
+    const k = Math.min((s.el.clientWidth - padX) / s.w, (s.el.clientHeight - padY) / s.h);
+    return s.w * Math.max(0.001, fill ? k : Math.min(k, 1 / dpr()));  // small photos aren't blown up, except to compare
+  };
+  const main = () => live().sort((a, b) => b.w - a.w)[0];  // 100 % goes by the photo with the most pixels
+  const real = () => { const s = main(); return s ? s.w / dpr() / fitW(s) : 1; };
+  const zMax = () => Math.max(8, real() * 8);
+  const zoomed = () => Z.z > 1.001;
+
+  function layout() {
+    const m = main();
+    if (m) {  // no empty edges: keep the photo over the middle as far as it reaches
+      const W = fitW(m) * Z.z, H = W * m.h / m.w;
+      const lim = (f, size, box) => size <= box ? 0.5 : Math.min(1 - box / 2 / size, Math.max(box / 2 / size, f));
+      Z.fx = lim(Z.fx, W, m.el.clientWidth);
+      Z.fy = lim(Z.fy, H, m.el.clientHeight);
+    }
+    for (const s of stages) {
+      s.el.classList.toggle("zoom", zoomed());
+      if (!s.it || !s.w) continue;
+      const W = fitW(s) * Z.z, H = W * s.h / s.w;
+      s.img.style.width = W + "px";
+      s.img.style.height = H + "px";
+      s.img.style.transform = `translate(${s.el.clientWidth / 2 - Z.fx * W}px,${s.el.clientHeight / 2 - Z.fy * H}px)`;
+      if (s.loaded && !s.orig && s.w > s.loaded + 2 && W * dpr() > s.loaded + 2) loadOriginal(s);
+    }
+    if (onchange) onchange(m ? Math.round(fitW(m) * Z.z * dpr() / m.w * 100) : null, zoomed());
+  }
+  function busy(s, on) { if (s.spin) s.spin.hidden = !on; }
+  function loadOriginal(s) {
+    s.orig = true;
+    busy(s, true);
+    const big = new Image(), seq = s.seq;
+    big.onload = () => { if (seq !== s.seq) return; s.img.src = big.src; s.loaded = big.naturalWidth; busy(s, false); };
+    big.onerror = () => { if (seq === s.seq) { busy(s, false); toast("The full-size photo could not be loaded"); } };
+    big.src = imgUrl("full", s.it.path) + "&orig=1";
+  }
+  function show(s, it, onfail) {
+    const seq = s.seq = (s.seq || 0) + 1;
+    Object.assign(s, { it, w: 0, h: 0, loaded: 0, orig: false });
+    s.img.classList.remove("ready");
+    s.img.onload = s.img.onerror = null;
+    s.img.removeAttribute("src");
+    busy(s, !!it);
+    if (!it) return;
+    // the blur list only knows the size it was scored at, so ask for the real one
+    const size = S.mode !== "blur" && it.w && it.h ? { w: it.w, h: it.h } : Promise.resolve(api.image_size(it.path)).catch(() => null);
+    const pic = new Image();
+    pic.onload = async () => {
+      let d = await size;
+      if (seq !== s.seq) return;
+      const pw = pic.naturalWidth, ph = pic.naturalHeight;
+      if (!d || !d.w || Math.abs(d.w / d.h - pw / ph) > 0.02 * (pw / ph)) d = { w: pw, h: ph };
+      s.w = d.w; s.h = d.h; s.loaded = pw;
+      s.img.src = pic.src;
+      s.img.classList.add("ready");
+      busy(s, false);
+      layout();
+    };
+    pic.onerror = () => { if (seq === s.seq) { busy(s, false); if (onfail) onfail(); } };
+    pic.src = imgUrl("full", it.path);
+  }
+  function zoomTo(z, s, e) {  // keep the point under the mouse where it is
+    s = s && s.w ? s : main();
+    if (!s) return;
+    const r = s.el.getBoundingClientRect(), W = fitW(s), H = W * s.h / s.w;
+    const dx = e ? e.clientX - r.left - r.width / 2 : 0, dy = e ? e.clientY - r.top - r.height / 2 : 0;
+    const px = Z.fx + dx / (W * Z.z), py = Z.fy + dy / (H * Z.z);
+    Z.z = Math.min(zMax(), Math.max(1, z));
+    Z.fx = px - dx / (W * Z.z);
+    Z.fy = py - dy / (H * Z.z);
+    layout();
+  }
+  const toggle = (s, e) => { if (zoomed()) reset(); else zoomTo(real() > 1.02 ? real() : 2, s, e); };
+  function reset() { Z.z = 1; Z.fx = Z.fy = 0.5; layout(); }
+
+  for (const s of stages) {
+    let d = null;
+    const off = () => !s.it || !s.w;
+    s.el.addEventListener("wheel", (e) => {
+      if (off()) return;
+      e.preventDefault();
+      zoomTo(Z.z * Math.exp(-Math.max(-150, Math.min(150, e.deltaY)) * 0.002), s, e);
+    }, { passive: false });
+    s.el.addEventListener("pointerdown", (e) => {
+      if (off() || e.button !== 0) return;
+      d = { x: e.clientX, y: e.clientY, moved: false };
+      s.el.setPointerCapture(e.pointerId);
+    });
+    s.el.addEventListener("pointermove", (e) => {
+      if (!d || off()) return;
+      const dx = e.clientX - d.x, dy = e.clientY - d.y;
+      if (!d.moved && Math.hypot(dx, dy) < 4) return;
+      d = { x: e.clientX, y: e.clientY, moved: true };
+      s.el.classList.add("drag");
+      const W = fitW(s) * Z.z;
+      Z.fx -= dx / W;
+      Z.fy -= dy / (W * s.h / s.w);
+      layout();
+    });
+    s.el.addEventListener("pointerup", (e) => {
+      if (d && !d.moved && !off()) toggle(s, e);  // a plain click: real size there, or back to fit
+      d = null;
+      s.el.classList.remove("drag");
+    });
+    s.el.addEventListener("pointercancel", () => { d = null; s.el.classList.remove("drag"); });
+  }
+  window.addEventListener("resize", layout);
+  return { show, layout, reset, toggle: () => toggle() };
+}
+function paintZoom(pct, btn, p, zoomed) {
+  $(p).textContent = pct == null ? "" : pct + "%";
+  $(btn).textContent = zoomed ? "Fit" : "100%";
+}
+const vStageZ = { el: $("#vStage"), img: $("#vImg"), spin: $("#vLoading") };
+const VZ = makeZoom([vStageZ], { padX: 140, padY: 90, onchange: (pct, z) => paintZoom(pct, "#vZoom", "#vPct", z) });
+const selLabel = (it, key) => `${S.sel.has(it.path) ? "Selected ✓" : "Select for removal"} <kbd>${key}</kbd>`;
+
 async function openViewer(i) {
   const it = S.items[i];
   if (!it) return;
@@ -857,10 +1040,11 @@ async function openViewer(i) {
     ? `${it.w ? it.w + "×" + it.h + " · " : ""}${it.dur ? fmtDurS(it.dur) + " · " : ""}${fmtBytes(it.size)}${it.taken ? " · " + fmtTaken(it.taken) : ""}${it.why ? " · " + it.why : ""}`
     : `Sharpness ${Math.round(it.score)}${it.size ? " · " + fmtBytes(it.size) : ""}${it.status === "keep" ? " · kept" : ""}`;
   $("#vKeep").hidden = S.mode === "dupes";
-  $("#vSel").textContent = S.sel.has(it.path) ? "Selected ✓" : "Select for removal";
-  setZoom(false);
+  $("#vSel").innerHTML = selLabel(it, "D");
+  $("#vCompare").hidden = !(S.mode === "dupes" && canCompare(S.groups[it.group]));
   const img = $("#vImg"), vid = $("#vVid"), isVid = it.kind === "video";
-  img.removeAttribute("src");
+  VZ.show(vStageZ, null);
+  VZ.reset();
   stopVideo();
   img.hidden = isVid;
   vid.hidden = !isVid;
@@ -871,13 +1055,7 @@ async function openViewer(i) {
     playVideo(it, i);
     return;
   }
-  $("#vLoading").hidden = false;
-  img.onload = () => { if (S.viewerIdx === i) $("#vLoading").hidden = true; };
-  img.onerror = () => {
-    $("#vLoading").hidden = true;
-    toast(it.kind === "video" ? "Videos can't be played here – use Show in folder" : "Could not open this photo");
-  };
-  img.src = imgUrl("full", it.path);
+  VZ.show(vStageZ, it, () => toast("Could not open this photo"));
 }
 /* ---------------------------------------------------------------- video player
    The built-in player (Edge WebView2) often plays only the sound of iPhone HEVC
@@ -1053,30 +1231,28 @@ $("#viewer").addEventListener("mousemove", showCtl);
   sc.addEventListener("pointerup", done);
   sc.addEventListener("pointercancel", done);
 })();
-function closeViewer() { stopVideo(); $("#viewer").hidden = true; S.viewerIdx = -1; }
+function closeViewer() {
+  const i = S.viewerIdx;
+  stopVideo();
+  VZ.show(vStageZ, null);
+  $("#viewer").hidden = true;
+  S.viewerIdx = -1;
+  leftOverlay(i);
+}
+/* Back in the list: show the photo that was open last, and catch up on changes. */
+function leftOverlay(i) {
+  const c = cardEl(i);
+  if (c) c.scrollIntoView({ block: "nearest" });
+  if (S.needsRefresh) { S.needsRefresh = false; refresh(); }
+}
 $("#vOpen").onclick = () => api.open_file(S.items[S.viewerIdx].path);
 function step(d) {
   const n = S.viewerIdx + d;
   if (n >= 0 && n < S.items.length) openViewer(n);
   if (n >= S.items.length - 5) loadMore();
 }
-function setZoom(z) {
-  zoomed = z;
-  $("#vStage").classList.toggle("zoom", z);
-  $("#vZoom").textContent = z ? "Fit" : "100%";
-}
-$("#vZoom").onclick = () => setZoom(!zoomed);
-$("#vStage").addEventListener("click", (e) => {
-  const st = $("#vStage"), img = $("#vImg");
-  if (st.classList.contains("video")) return;  // clicks belong to the video controls
-  if (!zoomed) {
-    const r = img.getBoundingClientRect();
-    const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
-    setZoom(true);
-    st.scrollLeft = fx * img.naturalWidth - st.clientWidth / 2;
-    st.scrollTop = fy * img.naturalHeight - st.clientHeight / 2;
-  } else setZoom(false);
-});
+$("#vZoom").onclick = VZ.toggle;
+$("#vCompare").onclick = () => { const i = S.viewerIdx; closeViewer(); openCompare(i); };
 $("#vClose").onclick = closeViewer;
 $("#vPrev").onclick = () => step(-1);
 $("#vNext").onclick = () => step(1);
@@ -1101,6 +1277,118 @@ function viewerSel() {
   step(1);
 }
 
+/* ---------------------------------------------------------------- side-by-side compare
+   Two photos of one group; the left one stays while Next goes through the others, then on
+   to the next group. */
+const C = { gi: -1, left: -1, right: -1 };
+$("#cPanes").innerHTML = [0, 1].map((k) => `<div class="c-pane" data-k="${k}">
+  <div class="v-stage"><img class="z-img" alt="" draggable="false"><div class="spinner" hidden></div></div>
+  <div class="c-cap"><div class="c-name"></div><div class="c-meta"></div><div class="muted small c-why"></div>
+  <div class="c-acts"><button class="btn small primary" data-a="sel"></button><button class="btn small" data-a="full">Open alone</button><button class="btn small" data-a="reveal">Show in Explorer</button></div></div></div>`).join("");
+const cPanes = [...document.querySelectorAll(".c-pane")];
+const cStages = cPanes.map((p) => ({ el: p.querySelector(".v-stage"), img: p.querySelector("img"), spin: p.querySelector(".spinner") }));
+const CZ = makeZoom(cStages, { padX: 16, padY: 16, fill: true, onchange: (pct, z) => paintZoom(pct, "#cZoom", "#cPct", z) });
+const cMembers = (gi) => S.items.reduce((a, it, i) => { if (it.group === gi) a.push(i); return a; }, []);
+
+function openCompare(i) {
+  const it = S.items[i];
+  if (!it) return;
+  const ms = cMembers(it.group);
+  C.gi = it.group;
+  C.left = ms[0];  // the suggested keeper
+  C.right = i === ms[0] ? ms[1] : i;
+  $("#cmp").hidden = false;
+  CZ.reset();
+  cStages.forEach((s) => { s.it = null; });
+  paintCompare();
+}
+function paintCompare() {
+  const g = S.groups[C.gi], ms = cMembers(C.gi), pair = [S.items[C.left], S.items[C.right]];
+  $("#cType").textContent = DUP_TYPES[g.type][0];
+  $("#cPos").textContent = `${ms.length} photos · group ${fmtN(C.gi + 1)} of ${fmtN(S.total)}`;
+  const most = (f) => f(pair[0]) === f(pair[1]) ? -1 : f(pair[0]) > f(pair[1]) ? 0 : 1;
+  const px = most((m) => (m.w || 0) * (m.h || 0)), sz = most((m) => m.size || 0);
+  const hi = (on, t) => on ? `<b>${t}</b>` : t;
+  pair.forEach((m, k) => {
+    const p = cPanes[k];
+    if (cStages[k].it !== m) CZ.show(cStages[k], m, () => toast("Could not open " + base(m.path)));
+    p.classList.toggle("best", m.role === "best");
+    p.classList.toggle("sel", S.sel.has(m.path));
+    p.querySelector(".c-name").textContent = p.querySelector(".c-name").title = m.rel;
+    p.querySelector(".c-meta").innerHTML = [m.w ? hi(px === k, `${m.w}×${m.h}`) : "", hi(sz === k && fmtBytes(pair[0].size) !== fmtBytes(pair[1].size), fmtBytes(m.size)),
+      esc(m.taken ? m.taken.replace(/^(\d{4}):(\d\d):(\d\d)/, "$1-$2-$3") : "no date"), esc(m.camera || "")].filter(Boolean).join(" · ");
+    p.querySelector(".c-why").textContent = m.role === "best" ? "Suggested keeper" : m.why;
+    p.querySelector('[data-a="sel"]').innerHTML = selLabel(m, k + 1);
+  });
+  $("#cStrip").innerHTML = ms.length < 3 ? "" : ms.map((i) =>
+    `<button data-i="${i}" class="${i === C.left || i === C.right ? "on" : ""}" title="${esc(S.items[i].rel)}"><img alt="" src="${esc(imgUrl("thumb", S.items[i].path))}"></button>`).join("");
+  $("#cPrev").disabled = !cStep(-1, true);
+  $("#cNext").disabled = !cStep(1, true);
+}
+/* Next or previous photo on the right, then on to the next group. test: only say if there is one. */
+function cStep(d, test) {
+  const others = cMembers(C.gi).filter((i) => i !== C.left), k = others.indexOf(C.right) + d;
+  if (k >= 0 && k < others.length) {
+    if (!test) { C.right = others[k]; paintCompare(); }
+    return true;
+  }
+  let gi = C.gi + d;
+  while (S.groups[gi] && (S.groups[gi].hidden || !canCompare(S.groups[gi]))) gi += d;
+  if (!S.groups[gi]) return false;
+  if (!test) {
+    const ms = cMembers(gi);
+    openCompare(d > 0 ? ms[1] : ms[ms.length - 1]);
+    if (gi >= S.groups.length - 5) loadMore().then(() => { if (!$("#cmp").hidden) paintCompare(); });
+  }
+  return true;
+}
+function cSelect(k) {
+  const i = k ? C.right : C.left;
+  setSel(i, !S.sel.has(S.items[i].path));
+  updateSel();
+  paintCompare();
+}
+function cSwap() { [C.left, C.right] = [C.right, C.left]; paintCompare(); }
+function closeCompare(quiet) {
+  const i = C.right;
+  $("#cmp").hidden = true;
+  cStages.forEach((s) => CZ.show(s, null));
+  if (!quiet) leftOverlay(i);
+}
+$("#cClose").onclick = () => closeCompare();
+$("#cZoom").onclick = CZ.toggle;
+$("#cSwap").onclick = cSwap;
+$("#cPrev").onclick = () => cStep(-1);
+$("#cNext").onclick = () => cStep(1);
+$("#cNot").onclick = async () => {
+  const gi = C.gi;
+  await hideGroup(gi);
+  C.right = cMembers(gi).pop();  // so Next leaves this group
+  if (C.right === C.left) C.left = cMembers(gi)[0];
+  if (!cStep(1)) closeCompare();
+};
+$("#cStrip").onclick = (e) => {
+  const b = e.target.closest("button"), i = b && +b.dataset.i;
+  if (b && i !== C.left) { C.right = i; paintCompare(); }
+};
+$("#cPanes").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-a]");
+  if (!b) return;
+  const k = +b.closest(".c-pane").dataset.k, i = k ? C.right : C.left;
+  if (b.dataset.a === "sel") cSelect(k);
+  if (b.dataset.a === "reveal") api.reveal(S.items[i].path);
+  if (b.dataset.a === "full") { openViewer(i); closeCompare(true); }
+});
+function compareKey(e) {
+  const k = e.key.toLowerCase();
+  if (e.key === "Escape") closeCompare();
+  else if (e.key === "ArrowRight") cStep(1);
+  else if (e.key === "ArrowLeft") cStep(-1);
+  else if (k === "1" || k === "2") cSelect(+k - 1);
+  else if (k === "s") cSwap();
+  else if (k === " " || k === "z") { e.preventDefault(); CZ.toggle(); }
+}
+
 document.addEventListener("keydown", (e) => {
   if (!$("#dialog").hidden) { 
     if (e.key === "Escape") $("#dlgCancel").click();
@@ -1111,22 +1399,22 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (!$("#jobDlg").hidden) return;
+  if (!$("#cmp").hidden) { compareKey(e); return; }
   if (!$("#viewer").hidden) {
-    if (e.key === "Escape") { closeViewer(); if (S.needsRefresh) { S.needsRefresh = false; refresh(true); } }
+    if (e.key === "Escape") closeViewer();
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "ArrowLeft") step(-1);
     else if (e.key.toLowerCase() === "k" && S.mode !== "dupes") viewerKeep();
     else if (e.key.toLowerCase() === "d") viewerSel();
     else if (e.key === " " && !$("#vVid").hidden) { e.preventDefault(); togglePlay(); showCtl(); }
     else if (e.key.toLowerCase() === "m" && !$("#vVid").hidden) { const v = $("#vVid"); v.muted = !v.muted; }
-    else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); setZoom(!zoomed); }
+    else if (e.key === " " || e.key.toLowerCase() === "z") { e.preventDefault(); if ($("#vVid").hidden) VZ.toggle(); }
     return;
   }
   if (e.key.toLowerCase() === "k" && S.sel.size && S.mode !== "dupes") doKeep([...S.sel]);
   if (e.key === "Escape" && S.sel.size) $("#selNone").click();
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !$("#review").hidden) { e.preventDefault(); $("#selAll").click(); }
 });
-$("#vClose").addEventListener("click", () => { if (S.needsRefresh) { S.needsRefresh = false; refresh(true); } });
 
 /* ---------------------------------------------------------------- boot */
 async function boot() {

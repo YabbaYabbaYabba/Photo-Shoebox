@@ -215,6 +215,9 @@ class Api:
     def query(self, root, threshold, folder="", show_kept=False, sort="score", offset=0, limit=120):
         return self._lib.query(root, float(threshold), folder, bool(show_kept), sort, int(offset), int(limit))
 
+    def image_size(self, path):
+        return engine.image_size(path)
+
     def image_base(self):
         """Where the page loads thumbnails / full images from."""
         if self._images is None:

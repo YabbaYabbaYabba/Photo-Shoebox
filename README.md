@@ -11,9 +11,10 @@
 - **Pause and resume** — scores are saved as it goes; close the app and it carries on where it stopped. "Scan for new" only looks at photos added since.
 - **Smart blur score** — each photo is split into a 4×4 grid and only the *sharpest* part counts, so portraits with a sharp face and a soft background aren't flagged.
 - **One slider** — drag the blur cut-off and the grid and histogram update live, blurriest first. Filter by folder, sort by name or size.
-- **Inspect before you decide** — double-click for a full-screen view, click to zoom to 100 % where you clicked. Keyboard: `←` `→` browse, `D` select, `K` keep, `Space` zoom, `Esc` close.
+- **Inspect before you decide** — double-click for a full-screen view, click to zoom to 100 % where you clicked – the original at its real size – scroll to zoom further and drag to move around. Keyboard: `←` `→` browse, `D` select, `K` keep, `Space` zoom, `Esc` close.
 - **Nothing is deleted** — selected photos move to a `_ToDelete` folder inside the library, keeping their sub-folders, with a progress bar and time left for big batches (Stop at any time; what was moved so far stays in History). Every move can be undone from History. When you're sure, **⋯ → Empty _ToDelete folder…** deletes it for good, also with a progress bar (or use the Recycle Bin option for local folders).
 - **Nothing left behind** — a photo's Live Photo clip and its `.json`, `.xmp` or `.aae` files move and come back together with it.
+- **Keeps your place** — after moving, keeping or undoing, the list stays where you were.
 - **Keep** — mark photos you want to keep (e.g. a plain blue sky that only *looks* soft) and they won't show up again.
 - **Private** — runs only on your PC. No account, no internet, no uploads.
 - macOS-style look – translucent sidebar, segmented tabs, glass controls – in light and dark mode.
@@ -34,6 +35,7 @@ The **Duplicates** tab finds copies of the same photo and suggests which one to 
 | Name case clash | `IMG_1.JPG` and `IMG_1.jpg` in one folder on a NAS; Windows can only open one of them, so they're listed to sort out on the NAS itself | never |
 
 - The suggested keeper (green) has the most pixels, then a capture date, then the larger file. Between identical copies it keeps the one in the bigger folder – your main library rather than a stray copy in an album.
+- **Compare** (or double-click) shows two copies side by side; zoom and drag move both together, so you can check the same detail in each. The larger size is marked green. Keys: `←` `→` other copies and groups, `1` `2` select left or right, `S` swap, `Space` 100 %, `Esc` close.
 - **Select suggested**, review, then **Move to _ToDelete** – the same safe, undoable move as for blurry photos. The app refuses to move every copy of a photo.
 - **Not duplicates** hides a group for good. **Export list…** saves everything as a CSV.
 - Matching uses a perceptual hash (dHash) of each photo after EXIF rotation, plus the capture time to tell edited copies from burst shots. Each photo is read once; re-scans only read new or changed files.
