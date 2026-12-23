@@ -82,8 +82,11 @@ function confirmDlg(title, html, okText, danger) {
     const ok = $("#dlgOk");
     ok.textContent = okText;
     ok.className = "btn " + (danger ? "danger-outline" : "primary");
+    const before = document.activeElement;
     $("#dialog").hidden = false;
-    const close = (v) => { $("#dialog").hidden = true; ok.onclick = $("#dlgCancel").onclick = null; res(v); };
+    // Enter presses the focused button: Cancel first for anything that can't be undone
+    (danger ? $("#dlgCancel") : ok).focus();
+    const close = (v) => { $("#dialog").hidden = true; if (before && before.focus) before.focus(); ok.onclick = $("#dlgCancel").onclick = null; res(v); };
     ok.onclick = () => close(true);
     $("#dlgCancel").onclick = () => close(false);
   });
@@ -564,7 +567,7 @@ $("#grid").addEventListener("click", (e) => {
 });
 $("#grid").addEventListener("dblclick", (e) => {
   const c = e.target.closest(".card");
-  if (c) { setSel(+c.dataset.i, false); updateSel(); openViewer(+c.dataset.i); }
+  if (c) openViewer(+c.dataset.i);  // the two clicks before it toggled the selection and back
 });
 
 function cardEl(i) { return $(`#grid .card[data-i="${i}"]`); }
@@ -607,22 +610,23 @@ async function doKeep(paths) {
 }
 $("#actKeep").onclick = () => doKeep([...S.sel]);
 
+function everyCopySelected() {
+  const n = S.mode === "dupes" ? S.groups.filter((g) => g.members.every((m) => S.sel.has(m.path))).length : 0;
+  if (n) toast(`${n} group${n > 1 ? "s have" : " has"} every copy selected – leave at least one copy of each photo.`, null, null, 8000);
+  return n > 0;
+}
+function refusedToast(r) { toast(`Not moved: ${base(r.failed[0].path)} – ${r.failed[0].error}`, null, null, 8000); }
+
 $("#actMove").onclick = async () => {
   const paths = [...S.sel];
-  if (S.mode === "dupes") {
-    const whole = S.groups.filter((g) => g.members.every((m) => S.sel.has(m.path)));
-    if (whole.length) {
-      toast(`${whole.length} group${whole.length > 1 ? "s have" : " has"} every copy selected – leave at least one copy of each photo.`, null, null, 8000);
-      return;
-    }
-  }
+  if (everyCopySelected()) return;
   const ok = await confirmDlg(`Move ${fmtN(paths.length)} ${S.mode === "dupes" ? "duplicates" : "photos"}?`,
-    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Nothing is deleted – you can undo this from History. When you're sure, use ⋯ → Empty _ToDelete folder.</p>`,
+    `<p>They go to <b>${esc(S.root)}\\_ToDelete</b>, keeping their sub-folders. Live Photo clips and .json / .xmp / .aae files that belong to them go along. Nothing is deleted – you can undo this from History. When you're sure, use ⋯ → Empty _ToDelete folder.</p>`,
     "Move to _ToDelete");
   if (!ok) return;
   const r = await runJob(() => api.start_move(S.root, paths, S.mode === "dupes"), "Moving to _ToDelete", "Moved");
   if (!r) return;
-  if (r.refused) { toast(`Not moved: ${base(r.failed[0].path)} – ${r.failed[0].error}`, null, null, 8000); return; }
+  if (r.refused) { refusedToast(r); return; }
   afterMove(r, paths, "Moved");
 };
 
@@ -660,13 +664,16 @@ async function runJob(start, title, verb, noun = "photos") {
 
 $("#actRecycle").onclick = async () => {
   const paths = [...S.sel];
-  const nas = S.root.startsWith("\\\\");
+  if (everyCopySelected()) return;
+  const nas = await api.is_network(S.root);  // also a share mapped to a drive letter
   const ok = await confirmDlg(`Send ${fmtN(paths.length)} photos to the Recycle Bin?`,
-    `<p>${nas ? "<b>Careful:</b> on a network share Windows may delete files permanently instead of using the Recycle Bin. Prefer “Move to _ToDelete” for NAS folders." : "You can restore them from the Windows Recycle Bin."}</p>`,
+    `<p>${nas ? "<b>Careful:</b> this folder is on a network share, where Windows may delete files permanently instead of using the Recycle Bin. Prefer “Move to _ToDelete” for NAS folders." : "You can restore them from the Windows Recycle Bin."} Live Photo clips and .json / .xmp / .aae files that belong to them go along.</p>`,
     "Recycle", true);
   if (!ok) return;
-  const r = await runJob(() => api.start_recycle(paths), "Sending to the Recycle Bin", "Recycled");
-  if (r) afterMove(r, paths, "Recycled");
+  const r = await runJob(() => api.start_recycle(S.root, paths, S.mode === "dupes"), "Sending to the Recycle Bin", "Recycled");
+  if (!r) return;
+  if (r.refused) { refusedToast(r); return; }
+  afterMove(r, paths, "Recycled");
 };
 
 function afterMove(r, paths, verb) {
@@ -676,7 +683,8 @@ function afterMove(r, paths, verb) {
   removeFromGrid(handled.filter((p) => !failed.has(p)));
   if (r.failed.length) toast(`${r.failed.length} could not be moved: ${r.failed[0].error}`, null, null, 8000);
   const msg = r.stopped ? `Stopped – ${verb.toLowerCase()} ${fmtN(r.moved)} of ${fmtN(paths.length)} photos`
-    : `${verb} ${fmtN(r.moved)} photos`;
+    : `${verb} ${fmtN(r.moved)} photos${r.along ? ` and ${fmtN(r.along)} files that belong to them` : ""}`;
+  if (r.left && r.left.length) toast(`${r.left.length} related files stayed: ${r.left[0].error}`, null, null, 8000);
   toast(msg, verb === "Moved" && r.moved ? "Undo" : null, () => undoBatch(r.batch), 8000);
   loadHistory();
 }
@@ -684,7 +692,7 @@ function afterMove(r, paths, verb) {
 async function undoBatch(batch) {
   const r = await runJob(() => api.start_undo(batch), "Putting photos back", "Restored");
   if (!r) return;
-  toast(`Restored ${fmtN(r.restored)} photos${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
+  toast(`Restored ${fmtN(r.restored)} files${r.failed.length ? ` · ${r.failed.length} not restored` : ""}${r.stopped ? " · stopped" : ""}`);
   loadHistory();
   refresh(true);
 }
@@ -1094,7 +1102,15 @@ function viewerSel() {
 }
 
 document.addEventListener("keydown", (e) => {
-  if (!$("#dialog").hidden) { if (e.key === "Escape") $("#dlgCancel").click(); if (e.key === "Enter") $("#dlgOk").click(); return; }
+  if (!$("#dialog").hidden) { 
+    if (e.key === "Escape") $("#dlgCancel").click();
+    if (e.key === "Tab") {  // stay inside the dialog; Enter and Space press the focused button
+      e.preventDefault();
+      (document.activeElement === $("#dlgCancel") ? $("#dlgOk") : $("#dlgCancel")).focus();
+    }
+    return;
+  }
+  if (!$("#jobDlg").hidden) return;
   if (!$("#viewer").hidden) {
     if (e.key === "Escape") { closeViewer(); if (S.needsRefresh) { S.needsRefresh = false; refresh(true); } }
     else if (e.key === "ArrowRight") step(1);

@@ -13,6 +13,7 @@
 - **One slider** — drag the blur cut-off and the grid and histogram update live, blurriest first. Filter by folder, sort by name or size.
 - **Inspect before you decide** — double-click for a full-screen view, click to zoom to 100 % where you clicked. Keyboard: `←` `→` browse, `D` select, `K` keep, `Space` zoom, `Esc` close.
 - **Nothing is deleted** — selected photos move to a `_ToDelete` folder inside the library, keeping their sub-folders, with a progress bar and time left for big batches (Stop at any time; what was moved so far stays in History). Every move can be undone from History. When you're sure, **⋯ → Empty _ToDelete folder…** deletes it for good, also with a progress bar (or use the Recycle Bin option for local folders).
+- **Nothing left behind** — a photo's Live Photo clip and its `.json`, `.xmp` or `.aae` files move and come back together with it.
 - **Keep** — mark photos you want to keep (e.g. a plain blue sky that only *looks* soft) and they won't show up again.
 - **Private** — runs only on your PC. No account, no internet, no uploads.
 - macOS-style look – translucent sidebar, segmented tabs, glass controls – in light and dark mode.
@@ -104,6 +105,9 @@ Tests (generate demo photos, scan, move, undo):
 ```powershell
 python tests/test_engine.py
 python tests/test_dupes.py
+python tests/test_videos.py
+python tests/test_clutter.py
+python tests/test_safety.py
 ```
 
 Build the single-file exe:

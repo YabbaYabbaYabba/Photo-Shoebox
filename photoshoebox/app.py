@@ -126,7 +126,31 @@ class Api:
         """Like move, but refuses anything that would remove every copy of a picture
         or touch a case-clash file."""
         refused = self._refuse_dupes(root, paths)
-        return refused or engine.move_to_todelete(self._lib, root, paths)
+        return refused or engine.move_to_todelete(self._lib, root, paths, guard=self._keeper_guard(root, paths))
+
+    def _keeper_guard(self, root, paths):
+        """Checked right before each file goes: a copy that stays must really be on disk
+        still, unchanged in size - it may have been deleted elsewhere since the scan. Covers
+        every grouped file, because a Live Photo clip that follows its photo can be a keeper."""
+        want = set(paths)
+        stays: dict[str, list] = {}
+        for g in self._dupes.groups(root):
+            left = [] if g["type"] == "case" else [(m["path"], m["size"]) for m in g["members"] if m["path"] not in want]
+            for m in g["members"]:
+                stays.setdefault(m["path"], []).append([x for x in left if x[0] != m["path"]])
+
+        def there(p, size):
+            try:
+                return os.path.getsize(p) == size
+            except OSError:
+                return False
+
+        def guard(path):
+            if all(any(there(p, s) for p, s in left) for left in stays.get(path, [])):
+                return None
+            return "the copy to keep is missing or has changed – scan again"
+
+        return guard
 
     def _refuse_dupes(self, root, paths):
         want = set(paths)
@@ -220,20 +244,29 @@ class Api:
 
     # -- the same actions in the background, with progress (job_status)
     def start_move(self, root, paths, dupes_only=False):
-        paths = list(paths)
+        paths, guard = list(paths), None
         if dupes_only:
             refused = self._refuse_dupes(root, paths)
             if refused:
                 return refused
+            guard = self._keeper_guard(root, paths)
         ok = self._job.start("move", len(paths),
-                             lambda prog, cancel: engine.move_to_todelete(self._lib, root, paths, prog, cancel))
+                             lambda prog, cancel: engine.move_to_todelete(self._lib, root, paths, prog, cancel, guard))
         return {"started": ok}
 
-    def start_recycle(self, paths):
-        paths = list(paths)
+    def start_recycle(self, root, paths, dupes_only=False):
+        paths, guard = list(paths), None
+        if dupes_only:
+            refused = self._refuse_dupes(root, paths)
+            if refused:
+                return refused
+            guard = self._keeper_guard(root, paths)
         ok = self._job.start("recycle", len(paths),
-                             lambda prog, cancel: engine.recycle(self._lib, paths, prog, cancel))
+                             lambda prog, cancel: engine.recycle(self._lib, paths, prog, cancel, guard))
         return {"started": ok}
+
+    def is_network(self, root):
+        return engine.is_network(root)
 
     def start_undo(self, batch):
         batch = int(batch)

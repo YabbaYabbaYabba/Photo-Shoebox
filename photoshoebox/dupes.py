@@ -94,8 +94,9 @@ def _unsigned(v):
 
 # ---------------------------------------------------------------- listing
 
-def walk(root: str, stop: threading.Event, progress=None):
-    """Yield (path, kind, size, mtime, clash). Uses scandir, whose stat comes with the
+def walk(root: str, stop: threading.Event, progress=None, unlisted=None):
+    """Yield (path, kind, size, mtime, clash). Folders and files that can't be read right now
+    are added to `unlisted`; if the top folder itself can't be, raises Unreachable. Uses scandir, whose stat comes with the
     directory listing on Windows - much faster than stat-ing each file on a NAS."""
     stack = [root]
     n = 0
@@ -104,6 +105,10 @@ def walk(root: str, stop: threading.Event, progress=None):
         try:
             entries = list(os.scandir(d))
         except OSError:
+            if d == root:
+                raise engine.Unreachable(root) from None
+            if unlisted is not None:
+                unlisted.append(d)
             continue
         folded = defaultdict(int)
         for e in entries:
@@ -120,6 +125,8 @@ def walk(root: str, stop: threading.Event, progress=None):
                     continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
+                if unlisted is not None:
+                    unlisted.append(e.path)
                 continue
             n += 1
             if progress and n % 200 == 0:
@@ -166,18 +173,25 @@ class DupeScanner:
 
     def _run(self, root):
         lib = self.lib
+        self._unread = 0
         try:
             with lib.lock:
-                known = {p: (s, m) for p, s, m in lib.db.execute(
-                    "SELECT path, size, mtime FROM fingerprints WHERE root=?", (root,))}
+                known, unread = {}, set()
+                for p, s, m, no_hash in lib.db.execute(
+                        "SELECT path, size, mtime, sha1 IS NULL FROM fingerprints WHERE root=?", (root,)):
+                    known[p] = (s, m)
+                    if no_hash:  # listed, but the scan was paused or the file couldn't be read
+                        unread.add(p)
 
             def listed(n):
                 self.state["message"] = f"Finding photos and videos… {n:,} so far"
 
-            todo, seen, new_rows = [], set(), []
-            for p, kind, size, mtime, clash in walk(root, self._stop, listed):
+            todo, seen, new_rows, unlisted = [], set(), [], []
+            for p, kind, size, mtime, clash in walk(root, self._stop, listed, unlisted):
                 seen.add(p)
                 if known.get(p) == (size, mtime):
+                    if kind == "image" and not clash and p in unread:
+                        todo.append((p, size))
                     continue
                 err = "case clash" if clash else None
                 new_rows.append((p, root, kind, size, mtime, None, 0, 0, None, None, None, err))
@@ -185,7 +199,9 @@ class DupeScanner:
                     todo.append((p, size))
             if self._stop.is_set():
                 return
-            gone = [p for p in known if p not in seen]
+            if known and not seen:  # an empty mount point looks just like this
+                raise engine.Unreachable(root)
+            gone = [p for p in known if p not in seen and not engine.under_any(p, unlisted)]
             with lib.lock, lib.db:
                 lib.db.executemany(
                     "INSERT OR REPLACE INTO fingerprints(path,root,kind,size,mtime,sha1,w,h,dhash,"
@@ -199,7 +215,8 @@ class DupeScanner:
                 vids = lib.db.execute(
                     "SELECT path, size, sha1 IS NULL AND size IN (SELECT size FROM fingerprints WHERE root=?"
                     " AND kind='video' AND status='' GROUP BY size HAVING COUNT(*)>1), dur IS NULL"
-                    " FROM fingerprints WHERE root=? AND kind='video' AND err IS NULL AND status=''",
+                    " FROM fingerprints WHERE root=? AND kind='video' AND status=''"
+                    " AND (err IS NULL OR err LIKE 'could not read%')",
                     (root, root)).fetchall()
             # job: (path, size, kind, hash it, read its length, weight for the time estimate)
             jobs = [(p, s, "image", True, False, s) for p, s in todo] + [
@@ -215,9 +232,13 @@ class DupeScanner:
         finally:
             lib.version += 1
             stopped = self._stop.is_set()
-            self.state.update(running=False, phase="stopped" if stopped else "done")
-            if not self.state["message"].startswith("Scan failed"):
-                self.state["message"] = "Paused – press Find duplicates to resume" if stopped else "Duplicate scan complete"
+            failed = self.state["message"].startswith("Scan failed")
+            self.state.update(running=False, phase="failed" if failed else "stopped" if stopped else "done")
+            if not failed:
+                n = self._unread
+                self.state["message"] = ("Paused – press Find duplicates to resume" if stopped else
+                                         f"{n:,} files could not be read – scan again to retry them" if n else
+                                         "Duplicate scan complete")
 
     def _process(self, jobs):
         lib, pending = self.lib, []
@@ -228,6 +249,9 @@ class DupeScanner:
             p, size, kind, want_hash, want_info, _ = job
             if kind == "video":
                 r = engine.video_info(p) if want_info else {}
+                if r.get("dur") == -1:  # no length in it, or the NAS went away? the latter raises
+                    with open(p, "rb") as fh:
+                        fh.read(1)
                 if want_hash:
                     h = hashlib.sha1()
                     with open(p, "rb") as fh:
@@ -268,6 +292,7 @@ class DupeScanner:
                         continue
                     except Exception as e:  # noqa: BLE001
                         r = {"err": f"could not read: {e}"[:200]}
+                        self._unread += 1
                     if r.get("err"):
                         self.state["errors"] += 1
                     if kind == "video":

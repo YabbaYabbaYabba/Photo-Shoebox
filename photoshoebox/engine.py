@@ -67,6 +67,32 @@ class Eta:
         return round(time.time() - self.started)
 
 
+class Unreachable(OSError):
+    """The scanned folder can't be opened, e.g. the NAS is off. Saved results must stay."""
+
+    def __init__(self, root):
+        super().__init__(f"can't open {root} – is the NAS or drive on? Nothing saved was changed")
+
+
+def under_any(path: str, folders) -> bool:
+    """Is path one of these folders / files, or inside one of them?"""
+    return any(path == d or path.startswith(d.rstrip("\\/") + os.sep) for d in folders)
+
+
+def is_network(path: str) -> bool:
+    """Network share, also when it is mapped to a drive letter (Z:). Windows has no
+    Recycle Bin there."""
+    path = os.path.abspath(path)
+    if path.startswith("\\\\"):
+        return True
+    drive = os.path.splitdrive(path)[0]
+    if os.name != "nt" or not drive:
+        return False
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4  # DRIVE_REMOTE
+
+
 def data_dir() -> str:
     env = os.environ.get("SHOEBOX_DATA")
     if env:
@@ -177,9 +203,19 @@ class Library:
         return [{"root": r, "count": blur.get(r, (0, 0))[0], "errors": blur.get(r, (0, 0))[1],
                  "dupe_count": dup.get(r, 0)} for r in sorted(set(blur) | set(dup))]
 
-    def known(self, root: str) -> set[str]:
+    def known(self, root: str, errors=True) -> set[str]:
         with self.lock:
-            return {r[0] for r in self.db.execute("SELECT path FROM photos WHERE root=?", (root,))}
+            return {r[0] for r in self.db.execute(
+                "SELECT path FROM photos WHERE root=?" + ("" if errors else " AND score IS NOT NULL"), (root,))}
+
+    def forget_missing(self, root: str, seen: set[str], unlisted):
+        """Drop photos that are no longer on disk. Moved ones stay, so Undo can bring them
+        back, and so does anything in a folder that could not be listed this time."""
+        there = {os.path.normcase(p) for p in seen}
+        with self.lock, self.db:
+            rows = self.db.execute("SELECT path FROM photos WHERE root=? AND status IN ('','keep')", (root,)).fetchall()
+            self.db.executemany("DELETE FROM photos WHERE path=?", [
+                (p,) for (p,) in rows if os.path.normcase(p) not in there and not under_any(p, unlisted)])
 
     def add(self, root: str, results):
         with self.lock, self.db:
@@ -290,20 +326,31 @@ class Scanner:
 
     def _run(self, root, rescan_errors):
         try:
-            if rescan_errors:
-                self.lib.forget_errors(root)
-            known = self.lib.known(root)
-            todo = []
-            for dp, dns, fns in os.walk(root):
+            known = self.lib.known(root, errors=not rescan_errors)
+            todo, seen, unlisted = [], set(), []
+
+            def cant_list(e):
+                if os.path.normpath(e.filename or root) == root:
+                    raise Unreachable(root)
+                unlisted.append(e.filename)
+
+            for dp, dns, fns in os.walk(root, onerror=cant_list):
                 dns[:] = [d for d in dns if d.lower() not in SKIP_DIRS and not d.startswith(".")]
                 if self._stop.is_set():
                     break
                 for fn in fns:
+                    seen.add(os.path.join(dp, fn))
                     if os.path.splitext(fn)[1].lower() in PHOTO_EXTS:
                         p = os.path.join(dp, fn)
                         if p not in known:
                             todo.append(p)
                 self.state["message"] = f"Finding photos… {len(todo):,} new"
+            if not self._stop.is_set():
+                if known and not seen:  # an empty mount point looks just like this
+                    raise Unreachable(root)
+                if rescan_errors:
+                    self.lib.forget_errors(root)
+                self.lib.forget_missing(root, seen, unlisted)
             self.state.update(phase="scanning", total=len(todo), started=time.time(),
                               message=f"{len(known):,} already scanned" if known else "")
             self._eta = Eta()
@@ -345,8 +392,9 @@ class Scanner:
             self.state["message"] = f"Scan failed: {e}"
         finally:
             stopped = self._stop.is_set()
-            self.state.update(running=False, phase="stopped" if stopped else "done", eta=None)
-            if not self.state["message"].startswith("Scan failed"):
+            failed = self.state["message"].startswith("Scan failed")
+            self.state.update(running=False, phase="failed" if failed else "stopped" if stopped else "done", eta=None)
+            if not failed:
                 self.state["message"] = "Paused – press Scan to resume" if stopped else "Scan complete"
 
 
@@ -582,6 +630,64 @@ class ThumbCache:
 
 # ---------------------------------------------------------------- file actions
 
+SIDECARS = {".json", ".xmp", ".aae"}
+LIVE_MAX = 4.0  # seconds: an iPhone Live Photo clip is about 3 s
+
+
+class _Companions:
+    """Files that belong to a photo and should go where it goes: its Live Photo clip
+    (IMG_1.MOV beside IMG_1.HEIC) and its .json / .xmp / .aae sidecar files."""
+
+    def __init__(self):
+        self.dirs: dict[str, tuple[dict, dict]] = {}
+
+    def _index(self, d):
+        if d not in self.dirs:
+            stems, named = {}, {}
+            try:
+                names = os.listdir(d)
+            except OSError:
+                names = []
+            for n in names:
+                low = n.lower()
+                stem, ext = os.path.splitext(low)
+                stems.setdefault(stem, set()).add(n)
+                if ext in SIDECARS:  # IMG_1.jpg.json, IMG_1.jpg.supplemental-metadata.json
+                    parts = stem.split(".")
+                    for k in range(1, len(parts) + 1):
+                        named.setdefault(".".join(parts[:k]), set()).add(n)
+            self.dirs[d] = stems, named
+        return self.dirs[d]
+
+    def of(self, path: str) -> list[str]:
+        d, name = os.path.split(path)
+        stem, ext = os.path.splitext(name.lower())
+        if ext not in PHOTO_EXTS and ext not in VIDEO_EXTS and ext not in (".heic", ".heif", ".gif"):
+            return []
+        stems, named = self._index(d)
+        out = set(named.get(name.lower(), ()))  # carries this file's full name, so it's only his
+        same = {n for n in stems.get(stem, ()) if n != name}
+        side = {n for n in same if os.path.splitext(n)[1].lower() in SIDECARS}
+        rest = same - side
+        clips = set()
+        if ext not in VIDEO_EXTS:
+            clips = {n for n in rest if is_video(n) and 0 < (mp4_duration(os.path.join(d, n)) or 0) <= LIVE_MAX}
+        if not rest - clips:  # shared by name only: stay while another photo or video uses them
+            out |= side | clips
+        for c in clips & out:
+            out |= named.get(c.lower(), set())
+        return [os.path.join(d, n) for n in sorted(out)]
+
+    def moved(self, path: str):
+        d, name = os.path.split(path)
+        if d in self.dirs:
+            stems, named = self.dirs[d]
+            parts = os.path.splitext(name.lower())[0].split(".")
+            stems.get(".".join(parts), set()).discard(name)
+            for k in range(1, len(parts) + 1):
+                named.get(".".join(parts[:k]), set()).discard(name)
+
+
 class _Batch:
     """Records finished moves every few files, so History is right even if the app
     is closed or the job is stopped half way."""
@@ -591,14 +697,50 @@ class _Batch:
         self.batch = int(time.time() * 1000)
         self.progress, self.cancel = progress, cancel
         self.pending, self.count, self.failed = [], 0, []
+        self.along, self.left = set(), []  # companion files that went too / could not go
+        self._comp = _Companions()
         self.flushed = time.time()
 
     def stopped(self) -> bool:
         return bool(self.cancel and self.cancel.is_set())
 
-    def ok(self, orig, dest):
+    def run(self, paths, act, guard=None):
+        """act(path) -> new path. guard(path) -> why it must stay, or None. Companion files
+        follow their photo; they're logged for Undo but not counted as photos."""
+        for i, p in enumerate(paths):
+            if self.stopped():
+                break
+            if p in self.along:  # selected itself, and already gone with its photo
+                self.along.discard(p)
+                self.count += 1
+            else:
+                try:
+                    why = guard(p) if guard else None
+                    if why:
+                        raise RuntimeError(why)
+                    extra = self._comp.of(p)
+                    self.ok(p, act(p))
+                    self._comp.moved(p)
+                    for c in extra:
+                        try:
+                            why = guard(c) if guard else None
+                            if why:
+                                raise RuntimeError(why)
+                            self.ok(c, act(c), along=True)
+                            self._comp.moved(c)
+                        except Exception as e:  # noqa: BLE001
+                            self.left.append({"path": c, "error": str(e)})
+                except Exception as e:  # noqa: BLE001
+                    self.fail(p, e)
+            self.step(i + 1, len(paths))
+        return self.result()
+
+    def ok(self, orig, dest, along=False):
         self.pending.append((orig, dest))
-        self.count += 1
+        if along:
+            self.along.add(orig)
+        else:
+            self.count += 1
         if len(self.pending) >= 200 or time.time() - self.flushed > 2:
             self.flush()
 
@@ -618,46 +760,35 @@ class _Batch:
 
     def result(self):
         self.flush()
-        return {"moved": self.count, "failed": self.failed, "batch": self.batch, "stopped": self.stopped()}
+        return {"moved": self.count, "failed": self.failed, "batch": self.batch, "stopped": self.stopped(),
+                "along": len(self.along), "left": self.left}
 
 
-def move_to_todelete(lib: Library, root: str, paths: list[str], progress=None, cancel=None):
+def move_to_todelete(lib: Library, root: str, paths: list[str], progress=None, cancel=None, guard=None):
     """Move files into <root>/_ToDelete keeping their sub-folders. Never deletes.
     progress(done, total) is called after each file; setting `cancel` stops after the current one."""
-    b = _Batch(lib, "move", "moved", progress, cancel)
-    for i, p in enumerate(paths):
-        if b.stopped():
-            break
-        try:
-            rel = os.path.relpath(p, root)
-            if rel.startswith(".."):
-                raise ValueError("outside the scanned folder")
-            dest = os.path.join(root, TODELETE, rel)
-            if os.path.exists(dest):
-                raise FileExistsError("already in _ToDelete")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            os.replace(p, dest)  # same folder tree, so a fast rename (server-side on a NAS)
-            b.ok(p, dest)
-        except Exception as e:  # noqa: BLE001
-            b.fail(p, e)
-        b.step(i + 1, len(paths))
-    return b.result()
+    def act(p):
+        rel = os.path.relpath(p, root)
+        if rel.startswith(".."):
+            raise ValueError("outside the scanned folder")
+        dest = os.path.join(root, TODELETE, rel)
+        if os.path.exists(dest):
+            raise FileExistsError("already in _ToDelete")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.replace(p, dest)  # same folder tree, so a fast rename (server-side on a NAS)
+        return dest
+
+    return _Batch(lib, "move", "moved", progress, cancel).run(paths, act, guard)
 
 
-def recycle(lib: Library, paths: list[str], progress=None, cancel=None):
+def recycle(lib: Library, paths: list[str], progress=None, cancel=None, guard=None):
     from send2trash import send2trash
 
-    b = _Batch(lib, "recycle", "recycled", progress, cancel)
-    for i, p in enumerate(paths):
-        if b.stopped():
-            break
-        try:
-            send2trash(p)
-            b.ok(p, "")
-        except Exception as e:  # noqa: BLE001
-            b.fail(p, e)
-        b.step(i + 1, len(paths))
-    return b.result()
+    def act(p):
+        send2trash(p)
+        return ""
+
+    return _Batch(lib, "recycle", "recycled", progress, cancel).run(paths, act, guard)
 
 
 def _todelete_files(root: str):

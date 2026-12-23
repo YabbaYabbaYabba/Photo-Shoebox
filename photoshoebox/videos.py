@@ -10,7 +10,7 @@ from . import engine
 
 CATS = ("short", "live", "large")
 SHORT = 3.0              # seconds: shorter clips are usually accidental
-LIVE_MAX = 4.0           # iPhone Live Photo clips are about 3 s
+LIVE_MAX = engine.LIVE_MAX
 LARGE = 300_000_000      # bytes
 PHOTO_EXTS = {".jpg", ".jpeg", ".heic", ".heif", ".png"}
 SORTS = {

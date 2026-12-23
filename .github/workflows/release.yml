@@ -39,6 +39,7 @@ jobs:
           python tests/test_dupes.py
           python tests/test_videos.py
           python tests/test_clutter.py
+          python tests/test_safety.py
 
       - name: Build exe
         run: pyinstaller PhotoShoebox.spec
